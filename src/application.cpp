@@ -1,112 +1,136 @@
 #include "application.hpp"
 #include "utils.hpp"
 
-#include <SDL3/SDL.h>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <vector>
 #define VOLK_IMPLEMENTATION
 #include <Volk/volk.h>
 #define VMA_IMPLEMENTATION
 #include <vma/vk_mem_alloc.h>
 
-#include <iostream>
-
 void Application::showError(const std::string &error_message) const {
-  SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", error_message.c_str(),
-                           window);
+  std::fprintf(stderr, "[nkrhuap][ERROR] %s\n", error_message.c_str());
+#ifdef _WIN32
+  OutputDebugStringA(("[nkrhuap][ERROR] " + error_message + "\n").c_str());
+#endif
 }
 
-bool Application::initialize() {
-  SDL_InitSubSystem(SDL_INIT_VIDEO);
-  window = SDL_CreateWindow("Salkantkay", width, height,
-                            SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
-  if (!window) {
-    std::string erro = "Erro ao criar janela: ";
-    erro += SDL_GetError();
-    showError(erro);
+bool Application::initialize(const EngineInitDesc &desc) {
+  if (!desc.window_handle) {
+    showError("Handle de janela nativo invalido.");
     return false;
   }
 
-  if (!initializeVulkan()) {
-    return false;
-  }
+  window_handle = desc.window_handle;
+  display_handle = desc.display_handle;
+  width = desc.width > 0 ? desc.width : 1;
+  height = desc.height > 0 ? desc.height : 1;
 
-  return true;
+  return initializeVulkan();
+}
+
+void Application::flushDeletions(uint64_t completed_timeline) {
+  deletion_ring_.flush(completed_timeline,
+                       [this](const PendingMeshRetirement &r) {
+                         mega_buffer_.free_mesh(r.vertex_byte_offset,
+                                                r.vertex_byte_size,
+                                                r.index_byte_offset,
+                                                r.index_byte_size);
+                         mesh_slot_map_.recycle_slot(r.slot_index);
+                       });
 }
 
 void Application::shutdown() {
   //  Wait in case resources are in use
-  vkDeviceWaitIdle(device);
+  if (device) {
+    vkDeviceWaitIdle(device);
 
-  //  Frame / sync object cleanup
-  if (timeline_semaphore) {
-    vkDestroySemaphore(device, timeline_semaphore, nullptr);
-  }
-  for (auto &res : frame_resources) {
-    vkDestroySemaphore(device, res.image_acquired_semaphore, nullptr);
-    vkDestroyCommandPool(device, res.command_pool, nullptr);
-  }
+    flushDeletions(UINT64_MAX);
+    transfer_staging_.shutdown();
+    mega_buffer_.shutdown();
 
-  //  Pipeline cleanup
-  if (pipeline_layout) {
-    vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
-  }
+    //  Frame / sync object cleanup
+    if (timeline_semaphore) {
+      vkDestroySemaphore(device, timeline_semaphore, nullptr);
+      timeline_semaphore = nullptr;
+    }
+    for (auto &res : frame_resources) {
+      res.instance_arena.shutdown(vma_allocator);
+      if (res.image_acquired_semaphore) {
+        vkDestroySemaphore(device, res.image_acquired_semaphore, nullptr);
+        res.image_acquired_semaphore = nullptr;
+      }
+      if (res.command_pool) {
+        vkDestroyCommandPool(device, res.command_pool, nullptr);
+        res.command_pool = nullptr;
+      }
+      res.command_buffer = nullptr;
+    }
 
-  if (pipeline) {
-    vkDestroyPipeline(device, pipeline, nullptr);
-  }
+    //  Pipeline cleanup
+    if (pipeline_layout) {
+      vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
+      pipeline_layout = nullptr;
+    }
 
-  //  Cleanup shaders
-  if (vert_shader) {
-    vkDestroyShaderModule(device, vert_shader, nullptr);
-  }
+    if (pipeline) {
+      vkDestroyPipeline(device, pipeline, nullptr);
+      pipeline = nullptr;
+    }
 
-  if (frag_shader) {
-    vkDestroyShaderModule(device, frag_shader, nullptr);
-  }
+    if (pipeline_cache) {
+      vkDestroyPipelineCache(device, pipeline_cache, nullptr);
+      pipeline_cache = nullptr;
+    }
 
-  //  Cleanup Swapchain
-  destroySwapchain();
+    //  Cleanup shaders
+    if (vert_shader) {
+      vkDestroyShaderModule(device, vert_shader, nullptr);
+      vert_shader = nullptr;
+    }
 
-  //  VMA
-  if (vma_allocator) {
-    vmaDestroyAllocator(vma_allocator);
+    if (frag_shader) {
+      vkDestroyShaderModule(device, frag_shader, nullptr);
+      frag_shader = nullptr;
+    }
+
+    //  Cleanup Swapchain
+    destroySwapchain();
+
+    //  VMA
+    if (vma_allocator) {
+      vmaDestroyAllocator(vma_allocator);
+      vma_allocator = nullptr;
+    }
   }
 
   //  cleanup vulkan
-  if (surface) {
+  if (surface && vulkan_instance) {
     vkDestroySurfaceKHR(vulkan_instance, surface, nullptr);
+    surface = nullptr;
   }
   if (device) {
     vkDestroyDevice(device, nullptr);
+    device = nullptr;
   }
   if (vulkan_instance) {
     vkDestroyInstance(vulkan_instance, nullptr);
+    vulkan_instance = nullptr;
   }
   volkFinalize();
-
-  if (window) {
-    SDL_DestroyWindow(window);
-  }
-  SDL_Quit();
 }
 
-void Application::run() {
-  running = true;
-  while (running) {
-    SDL_Event event{0};
-    while (SDL_PollEvent(&event)) {
-      if (event.type == SDL_EVENT_QUIT) {
-        running = false;
-        break;
-      } else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
-        width = event.window.data1;
-        height = event.window.data2;
-        break;
-      }
-    }
-
-    render();
-  };
+void Application::resize(uint32_t new_width, uint32_t new_height) {
+  width = new_width;
+  height = new_height;
+  if (width > 0 && height > 0 &&
+      (width != swapchain_width || height != swapchain_height)) {
+    require_swapchain_in_recreate = true;
+  }
 }
 
 bool Application::initializeVulkan() {
@@ -122,8 +146,8 @@ bool Application::initializeVulkan() {
     showError("Falha ao encontrar um dispositivo fisico apropriado.");
     return false;
   }
-  if (!findGraphicsQueue()) {
-    showError("Falha ao encontrar uma fila grafica compativel.");
+  if (!findQueueFamilies()) {
+    showError("Falha ao encontrar filas Vulkan compativeis.");
     return false;
   }
   if (!createDevice(physical_device)) {
@@ -158,6 +182,41 @@ bool Application::initializeVulkan() {
     return false;
   }
 
+  std::array<uint32_t, 3> unique_families{gfx_queue_fam_idx, UINT32_MAX,
+                                          UINT32_MAX};
+  uint32_t unique_count{1};
+  auto push_unique = [&](uint32_t fam_idx) {
+    for (uint32_t i{0}; i < unique_count; ++i) {
+      if (unique_families[i] == fam_idx) {
+        return;
+      }
+    }
+    unique_families[unique_count++] = fam_idx;
+  };
+  push_unique(compute_queue_fam_idx);
+  push_unique(transfer_queue_fam_idx);
+
+  if (!mega_buffer_.initialize(device, vma_allocator, unique_families.data(),
+                               unique_count, mega_vertex_bytes,
+                               mega_index_bytes)) {
+    showError("Falha ao inicializar MegaBuffer.");
+    return false;
+  }
+  if (!transfer_staging_.initialize(device, vma_allocator,
+                                    transfer_queue_fam_idx, transfer_queue,
+                                    staging_ring_bytes)) {
+    showError("Falha ao inicializar RingStagingTransfer.");
+    return false;
+  }
+  for (auto &res : frame_resources) {
+    if (!res.instance_arena.initialize(device, vma_allocator,
+                                       max_instances_per_frame)) {
+      showError("Falha ao inicializar FrameInstanceArena ReBAR/WC.");
+      return false;
+    }
+  }
+  mesh_slot_map_.reserve(1024);
+
   return true;
 }
 
@@ -175,19 +234,33 @@ bool Application::createVulkanInstance() {
       .apiVersion = vulkan_version,
   };
 
-  uint32_t inst_ext_count{0};
-  const char *const *extensions{
-      SDL_Vulkan_GetInstanceExtensions(&inst_ext_count)};
+  std::vector<const char *> extensions{VK_KHR_SURFACE_EXTENSION_NAME};
+#ifdef _WIN32
+  extensions.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+#endif
 
-  std::vector<const char *> requested_layers{"VK_LAYER_KHRONOS_validation"};
+  std::vector<const char *> enabled_layers;
+  uint32_t layer_count{0};
+  vkEnumerateInstanceLayerProperties(&layer_count, nullptr);
+  std::vector<VkLayerProperties> available_layers(layer_count);
+  if (layer_count > 0) {
+    vkEnumerateInstanceLayerProperties(&layer_count, available_layers.data());
+  }
+  constexpr const char *validation_layer = "VK_LAYER_KHRONOS_validation";
+  for (const auto &layer : available_layers) {
+    if (std::strcmp(layer.layerName, validation_layer) == 0) {
+      enabled_layers.push_back(validation_layer);
+      break;
+    }
+  }
 
   VkInstanceCreateInfo instance_create_info{
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pApplicationInfo = &app_info,
-      .enabledLayerCount = static_cast<uint32_t>(requested_layers.size()),
-      .ppEnabledLayerNames = requested_layers.data(),
-      .enabledExtensionCount = inst_ext_count,
-      .ppEnabledExtensionNames = extensions,
+      .enabledLayerCount = static_cast<uint32_t>(enabled_layers.size()),
+      .ppEnabledLayerNames = enabled_layers.data(),
+      .enabledExtensionCount = static_cast<uint32_t>(extensions.size()),
+      .ppEnabledExtensionNames = extensions.data(),
   };
 
   if (vkCreateInstance(&instance_create_info, nullptr, &vulkan_instance) !=
@@ -200,28 +273,39 @@ bool Application::createVulkanInstance() {
 }
 
 bool Application::createSurface() {
-  if (!SDL_Vulkan_CreateSurface(window, vulkan_instance, nullptr, &surface)) {
-    return false;
-  }
-  return true;
+#ifdef _WIN32
+  HINSTANCE hinstance = display_handle
+                            ? static_cast<HINSTANCE>(display_handle)
+                            : GetModuleHandleW(nullptr);
+  VkWin32SurfaceCreateInfoKHR surface_create_info{
+      .sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
+      .hinstance = hinstance,
+      .hwnd = static_cast<HWND>(window_handle),
+  };
+  return vkCreateWin32SurfaceKHR(vulkan_instance, &surface_create_info,
+                                 nullptr, &surface) == VK_SUCCESS;
+#else
+  showError("WSI nativo nao implementado para esta plataforma.");
+  return false;
+#endif
 }
 
 VkPhysicalDevice Application::findPhysicalDevice() {
   uint32_t physical_device_count{0};
   vkEnumeratePhysicalDevices(vulkan_instance, &physical_device_count, nullptr);
+  if (physical_device_count == 0) {
+    return nullptr;
+  }
   std::vector<VkPhysicalDevice> physical_devices(physical_device_count);
   vkEnumeratePhysicalDevices(vulkan_instance, &physical_device_count,
                              physical_devices.data());
-  VkPhysicalDevice physical_device{nullptr};
-  if (physical_device_count) {
-    physical_device = physical_devices[0];
-    for (auto &pDev : physical_devices) {
-      VkPhysicalDeviceProperties props{};
-      vkGetPhysicalDeviceProperties(pDev, &props);
-      if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-        physical_device = pDev;
-        break;
-      }
+  VkPhysicalDevice physical_device{physical_devices[0]};
+  for (auto &pDev : physical_devices) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(pDev, &props);
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      physical_device = pDev;
+      break;
     }
   }
 
@@ -247,40 +331,107 @@ VkPhysicalDevice Application::findPhysicalDevice() {
   return physical_device;
 }
 
-bool Application::findGraphicsQueue() {
+bool Application::findQueueFamilies() {
   uint32_t queue_fam_count{0};
   vkGetPhysicalDeviceQueueFamilyProperties2(physical_device, &queue_fam_count,
                                             nullptr);
+  if (queue_fam_count == 0) {
+    return false;
+  }
   std::vector<VkQueueFamilyProperties2> queue_fam_props(
       queue_fam_count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
   vkGetPhysicalDeviceQueueFamilyProperties2(physical_device, &queue_fam_count,
                                             queue_fam_props.data());
 
-  for (int current_fam_idx{0}; current_fam_idx < queue_fam_props.size();
-       current_fam_idx++) {
-    VkBool32 has_present_support{false};
-    vkGetPhysicalDeviceSurfaceSupportKHR(physical_device, current_fam_idx,
-                                         surface, &has_present_support);
+  gfx_queue_fam_idx = UINT32_MAX;
+  compute_queue_fam_idx = UINT32_MAX;
+  transfer_queue_fam_idx = UINT32_MAX;
 
-    const auto &props{queue_fam_props[current_fam_idx]};
-    if (props.queueFamilyProperties.queueFlags & VK_QUEUE_GRAPHICS_BIT &&
-        has_present_support) {
-      gfx_queue_fam_idx = current_fam_idx;
-      return true;
+  for (uint32_t i{0}; i < queue_fam_count; ++i) {
+    const auto flags = queue_fam_props[i].queueFamilyProperties.queueFlags;
+    VkBool32 has_present_support{VK_FALSE};
+    vkGetPhysicalDeviceSurfaceSupportKHR(physical_device, i, surface,
+                                         &has_present_support);
+
+    if (gfx_queue_fam_idx == UINT32_MAX &&
+        (flags & VK_QUEUE_GRAPHICS_BIT) && has_present_support) {
+      gfx_queue_fam_idx = i;
+    }
+
+    // Prefer dedicated async compute queue (Compute without Graphics)
+    if (compute_queue_fam_idx == UINT32_MAX &&
+        (flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT)) {
+      compute_queue_fam_idx = i;
+    }
+
+    // Prefer dedicated DMA transfer queue (Transfer without Graphics/Compute)
+    if (transfer_queue_fam_idx == UINT32_MAX &&
+        (flags & VK_QUEUE_TRANSFER_BIT) &&
+        !(flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+      transfer_queue_fam_idx = i;
     }
   }
-  return false;
+
+  if (gfx_queue_fam_idx == UINT32_MAX) {
+    return false;
+  }
+
+  // Deterministic fallbacks when hardware shares queue families
+  if (compute_queue_fam_idx == UINT32_MAX) {
+    for (uint32_t i{0}; i < queue_fam_count; ++i) {
+      if (queue_fam_props[i].queueFamilyProperties.queueFlags &
+          VK_QUEUE_COMPUTE_BIT) {
+        compute_queue_fam_idx = i;
+        break;
+      }
+    }
+    if (compute_queue_fam_idx == UINT32_MAX) {
+      compute_queue_fam_idx = gfx_queue_fam_idx;
+    }
+  }
+
+  if (transfer_queue_fam_idx == UINT32_MAX) {
+    for (uint32_t i{0}; i < queue_fam_count; ++i) {
+      if (i != gfx_queue_fam_idx &&
+          (queue_fam_props[i].queueFamilyProperties.queueFlags &
+           VK_QUEUE_TRANSFER_BIT)) {
+        transfer_queue_fam_idx = i;
+        break;
+      }
+    }
+    if (transfer_queue_fam_idx == UINT32_MAX) {
+      transfer_queue_fam_idx = gfx_queue_fam_idx;
+    }
+  }
+
+  return true;
 }
 
 bool Application::createDevice(VkPhysicalDevice physical_device) {
-  float queue_priority{1.0f};
-  std::vector<uint32_t> queue_families{gfx_queue_fam_idx};
+  constexpr float queue_priority{1.0f};
+  std::array<uint32_t, 3> unique_families{gfx_queue_fam_idx, UINT32_MAX,
+                                          UINT32_MAX};
+  uint32_t unique_count{1};
 
-  VkDeviceQueueCreateInfo gfx_queue_info{
-      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-      .queueFamilyIndex = gfx_queue_fam_idx,
-      .queueCount = 1,
-      .pQueuePriorities = &queue_priority};
+  auto push_unique = [&](uint32_t fam_idx) {
+    for (uint32_t i{0}; i < unique_count; ++i) {
+      if (unique_families[i] == fam_idx) {
+        return;
+      }
+    }
+    unique_families[unique_count++] = fam_idx;
+  };
+  push_unique(compute_queue_fam_idx);
+  push_unique(transfer_queue_fam_idx);
+
+  std::array<VkDeviceQueueCreateInfo, 3> queue_infos{};
+  for (uint32_t i{0}; i < unique_count; ++i) {
+    queue_infos[i] = VkDeviceQueueCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = unique_families[i],
+        .queueCount = 1,
+        .pQueuePriorities = &queue_priority};
+  }
 
   VkPhysicalDeviceVulkan14Features supported_features_14{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
@@ -298,35 +449,53 @@ bool Application::createDevice(VkPhysicalDevice physical_device) {
 
   if (!supported_features_13.dynamicRendering ||
       !supported_features_13.synchronization2 ||
-      !supported_features_12.timelineSemaphore) {
-    showError("Dispositivo fisico nao cumpre com os requerimentos basicos.");
+      !supported_features_12.timelineSemaphore ||
+      !supported_features_12.bufferDeviceAddress) {
+    showError("Dispositivo fisico nao cumpre com os requerimentos basicos (DynamicRendering, Sync2, TimelineSemaphore, BDA).");
     return false;
   }
+
+  supports_push_descriptor = supported_features_14.pushDescriptor == VK_TRUE;
+  supports_dynamic_rendering_local_read =
+      supported_features_14.dynamicRenderingLocalRead == VK_TRUE;
 
   VkPhysicalDeviceVulkan14Features features_14{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
       .pNext = nullptr,
+      .dynamicRenderingLocalRead =
+          supported_features_14.dynamicRenderingLocalRead,
+      .maintenance5 = supported_features_14.maintenance5,
+      .maintenance6 = supported_features_14.maintenance6,
+      .pushDescriptor = supported_features_14.pushDescriptor,
   };
   VkPhysicalDeviceVulkan13Features features_13{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .pNext = &features_14,
       .synchronization2 = VK_TRUE,
-      .dynamicRendering = VK_TRUE};
+      .dynamicRendering = VK_TRUE,
+      .maintenance4 = supported_features_13.maintenance4};
   VkPhysicalDeviceVulkan12Features features_12{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &features_13,
-      .timelineSemaphore = VK_TRUE};
+      .drawIndirectCount = supported_features_12.drawIndirectCount,
+      .descriptorIndexing = supported_features_12.descriptorIndexing,
+      .descriptorBindingPartiallyBound =
+          supported_features_12.descriptorBindingPartiallyBound,
+      .runtimeDescriptorArray = supported_features_12.runtimeDescriptorArray,
+      .scalarBlockLayout = supported_features_12.scalarBlockLayout,
+      .timelineSemaphore = VK_TRUE,
+      .bufferDeviceAddress = VK_TRUE};
   VkPhysicalDeviceFeatures2 features{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
       .pNext = &features_12};
 
-  const std::vector<const char *> device_extensions{
+  constexpr std::array<const char *, 1> device_extensions{
       VK_KHR_SWAPCHAIN_EXTENSION_NAME};
   VkDeviceCreateInfo dev_create_info{
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &features,
-      .queueCreateInfoCount = 1,
-      .pQueueCreateInfos = &gfx_queue_info,
+      .queueCreateInfoCount = unique_count,
+      .pQueueCreateInfos = queue_infos.data(),
       .enabledExtensionCount = static_cast<uint32_t>(device_extensions.size()),
       .ppEnabledExtensionNames = device_extensions.data(),
       .pEnabledFeatures = nullptr};
@@ -336,9 +505,14 @@ bool Application::createDevice(VkPhysicalDevice physical_device) {
     return false;
   }
 
+  // Load device-level ICD entry points directly, bypassing loader trampolines.
+  volkLoadDevice(device);
+
   vkGetDeviceQueue(device, gfx_queue_fam_idx, 0, &gfx_queue);
-  if (!gfx_queue) {
-    showError("Nao foi possivel encontrar a fila grafica");
+  vkGetDeviceQueue(device, compute_queue_fam_idx, 0, &compute_queue);
+  vkGetDeviceQueue(device, transfer_queue_fam_idx, 0, &transfer_queue);
+  if (!gfx_queue || !compute_queue || !transfer_queue) {
+    showError("Nao foi possivel obter as filas Vulkan.");
     return false;
   }
 
@@ -346,6 +520,26 @@ bool Application::createDevice(VkPhysicalDevice physical_device) {
 }
 
 bool Application::initializeVMA() {
+  VkPhysicalDeviceMemoryProperties2 mem_props{
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+  vkGetPhysicalDeviceMemoryProperties2(physical_device, &mem_props);
+
+  supports_rebar = false;
+  for (uint32_t i{0}; i < mem_props.memoryProperties.memoryTypeCount; ++i) {
+    const auto &mem_type = mem_props.memoryProperties.memoryTypes[i];
+    constexpr VkMemoryPropertyFlags rebar_flags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    if ((mem_type.propertyFlags & rebar_flags) == rebar_flags) {
+      const auto heap_size =
+          mem_props.memoryProperties.memoryHeaps[mem_type.heapIndex].size;
+      if (heap_size > (256ull * 1024ull * 1024ull)) {
+        supports_rebar = true;
+        break;
+      }
+    }
+  }
+
   VmaVulkanFunctions vma_function_info{};
   VmaAllocatorCreateInfo vma_allocator_info{
       .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
@@ -363,21 +557,68 @@ bool Application::initializeVMA() {
   return true;
 }
 
-bool Application::createSwapchain(uint32_t width, uint32_t height) {
-  swapchain_width = width;
-  swapchain_height = height;
-
+bool Application::createSwapchain(uint32_t req_width, uint32_t req_height,
+                                  VkSwapchainKHR old_swapchain) {
   VkSurfaceCapabilitiesKHR surface_capabilities{};
   if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
           physical_device, surface, &surface_capabilities) != VK_SUCCESS) {
     showError("Nao pode buscar pelas capacidades da superficie");
+    if (old_swapchain != VK_NULL_HANDLE) {
+      vkDestroySwapchainKHR(device, old_swapchain, nullptr);
+      swapchain = nullptr;
+    }
     return false;
+  }
+
+  VkExtent2D extent{};
+  if (surface_capabilities.currentExtent.width != UINT32_MAX) {
+    extent = surface_capabilities.currentExtent;
+  } else {
+    extent.width = std::clamp(req_width, surface_capabilities.minImageExtent.width,
+                              surface_capabilities.maxImageExtent.width);
+    extent.height =
+        std::clamp(req_height, surface_capabilities.minImageExtent.height,
+                   surface_capabilities.maxImageExtent.height);
+  }
+
+  if (extent.width == 0 || extent.height == 0) {
+    if (old_swapchain != VK_NULL_HANDLE) {
+      vkDestroySwapchainKHR(device, old_swapchain, nullptr);
+      swapchain = nullptr;
+    }
+    return false;
+  }
+
+  swapchain_width = extent.width;
+  swapchain_height = extent.height;
+
+  uint32_t desired_image_count = surface_capabilities.minImageCount + 1;
+  if (surface_capabilities.maxImageCount > 0 &&
+      desired_image_count > surface_capabilities.maxImageCount) {
+    desired_image_count = surface_capabilities.maxImageCount;
+  }
+
+  uint32_t present_mode_count{0};
+  vkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface,
+                                            &present_mode_count, nullptr);
+  std::vector<VkPresentModeKHR> present_modes(present_mode_count);
+  if (present_mode_count > 0) {
+    vkGetPhysicalDeviceSurfacePresentModesKHR(
+        physical_device, surface, &present_mode_count, present_modes.data());
+  }
+
+  VkPresentModeKHR chosen_present_mode{VK_PRESENT_MODE_FIFO_KHR};
+  for (VkPresentModeKHR mode : present_modes) {
+    if (mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+      chosen_present_mode = mode;
+      break;
+    }
   }
 
   VkSwapchainCreateInfoKHR swapchain_create_info{
       .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
       .surface = surface,
-      .minImageCount = surface_capabilities.minImageCount,
+      .minImageCount = desired_image_count,
       .imageFormat = swapchain_format,
       .imageColorSpace = VK_COLORSPACE_SRGB_NONLINEAR_KHR,
       .imageExtent{.width = swapchain_width, .height = swapchain_height},
@@ -385,13 +626,22 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
       .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
       .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
       .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-      .presentMode = VK_PRESENT_MODE_FIFO_KHR};
+      .presentMode = chosen_present_mode,
+      .clipped = VK_TRUE,
+      .oldSwapchain = old_swapchain};
 
-  if (vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr,
-                           &swapchain) != VK_SUCCESS) {
+  VkSwapchainKHR new_swapchain{VK_NULL_HANDLE};
+  const VkResult sc_result = vkCreateSwapchainKHR(
+      device, &swapchain_create_info, nullptr, &new_swapchain);
+  if (old_swapchain != VK_NULL_HANDLE) {
+    vkDestroySwapchainKHR(device, old_swapchain, nullptr);
+  }
+  if (sc_result != VK_SUCCESS) {
+    swapchain = nullptr;
     showError("Erro ao criar swapchain");
     return false;
   }
+  swapchain = new_swapchain;
 
   uint32_t image_count{0};
   vkGetSwapchainImagesKHR(device, swapchain, &image_count, nullptr);
@@ -467,7 +717,7 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
   return true;
 }
 
-void Application::destroySwapchain() {
+void Application::destroySwapchain(bool destroy_swapchain_handle) {
   for (VkImageView swapchain_image_view : swapchain_image_views) {
     vkDestroyImageView(device, swapchain_image_view, nullptr);
   }
@@ -478,24 +728,34 @@ void Application::destroySwapchain() {
   }
   render_complete_semaphores.clear();
 
-  if (swapchain) {
+  if (destroy_swapchain_handle && swapchain) {
     vkDestroySwapchainKHR(device, swapchain, nullptr);
     swapchain = nullptr;
   }
 
   if (depth_image_view) {
     vkDestroyImageView(device, depth_image_view, nullptr);
-    vmaDestroyImage(vma_allocator, depth_image, depth_image_allocation);
     depth_image_view = nullptr;
+  }
+  if (depth_image) {
+    vmaDestroyImage(vma_allocator, depth_image, depth_image_allocation);
+    depth_image = nullptr;
+    depth_image_allocation = nullptr;
   }
 }
 
 VkShaderModule
 Application::createShaderModule(const std::string &file_name) const {
-  const std::string shader_path{"src/shaders/" + file_name + ".spv"};
-  const std::vector<uint32_t> spv{readBinaryFile(shader_path)};
+  const std::filesystem::path exe_shader_path =
+      getExecutableDirectory() / "shaders" / (file_name + ".spv");
+  std::filesystem::path resolved_path = exe_shader_path;
+  if (!std::filesystem::exists(resolved_path)) {
+    resolved_path = std::filesystem::path("src/shaders") / (file_name + ".spv");
+  }
+
+  const std::vector<uint32_t> spv{readBinaryFile(resolved_path)};
   if (spv.empty()) {
-    showError("O spv n existe no caminho: " + shader_path);
+    showError("O spv n existe no caminho: " + exe_shader_path.string());
     return nullptr;
   }
 
@@ -520,29 +780,56 @@ bool Application::createShaders() {
 }
 
 VkPipeline Application::createGraphicsPipeline() {
+  VkPushConstantRange push_constant_range{
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+      .offset = 0,
+      .size = sizeof(NkPushConstants)};
   VkPipelineLayoutCreateInfo pipeline_layout_info{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .setLayoutCount = 0,
-      .pushConstantRangeCount = 0};
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &push_constant_range};
   if (vkCreatePipelineLayout(device, &pipeline_layout_info, nullptr,
                              &pipeline_layout) != VK_SUCCESS) {
     showError("Impossibilitado de criar o layout da pipeline");
     return nullptr;
   }
 
-  const char *entry_point = "main";
-  std::vector<VkPipelineShaderStageCreateInfo> shader_stages{
-      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-       .stage = VK_SHADER_STAGE_VERTEX_BIT,
-       .module = vert_shader,
-       .pName = entry_point},
-      {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-       .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-       .module = frag_shader,
-       .pName = entry_point}};
+  constexpr char entry_point[] = "main";
+  std::array<VkPipelineShaderStageCreateInfo, 2> shader_stages{
+      VkPipelineShaderStageCreateInfo{
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_VERTEX_BIT,
+          .module = vert_shader,
+          .pName = entry_point},
+      VkPipelineShaderStageCreateInfo{
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+          .module = frag_shader,
+          .pName = entry_point}};
 
+  VkVertexInputBindingDescription vertex_binding{
+      .binding = 0,
+      .stride = sizeof(NkVertex),
+      .inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
+  std::array<VkVertexInputAttributeDescription, 2> vertex_attributes{
+      VkVertexInputAttributeDescription{
+          .location = 0,
+          .binding = 0,
+          .format = VK_FORMAT_R32G32B32_SFLOAT,
+          .offset = static_cast<uint32_t>(offsetof(NkVertex, position))},
+      VkVertexInputAttributeDescription{
+          .location = 1,
+          .binding = 0,
+          .format = VK_FORMAT_R32G32B32_SFLOAT,
+          .offset = static_cast<uint32_t>(offsetof(NkVertex, color))}};
   VkPipelineVertexInputStateCreateInfo vert_input_info{
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .vertexBindingDescriptionCount = 1,
+      .pVertexBindingDescriptions = &vertex_binding,
+      .vertexAttributeDescriptionCount =
+          static_cast<uint32_t>(vertex_attributes.size()),
+      .pVertexAttributeDescriptions = vertex_attributes.data()};
 
   VkPipelineInputAssemblyStateCreateInfo input_assembly_info{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -582,8 +869,8 @@ VkPipeline Application::createGraphicsPipeline() {
       .attachmentCount = 1,
       .pAttachments = &attach_state};
 
-  std::vector<VkDynamicState> dynamic_state{VK_DYNAMIC_STATE_VIEWPORT,
-                                            VK_DYNAMIC_STATE_SCISSOR};
+  constexpr std::array<VkDynamicState, 2> dynamic_state{
+      VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
   VkPipelineDynamicStateCreateInfo dynamic_state_info{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
       .dynamicStateCount = static_cast<uint32_t>(dynamic_state.size()),
@@ -594,6 +881,13 @@ VkPipeline Application::createGraphicsPipeline() {
       .colorAttachmentCount = 1,
       .pColorAttachmentFormats = &swapchain_format,
       .depthAttachmentFormat = depth_format};
+
+  VkPipelineCacheCreateInfo cache_info{
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  if (vkCreatePipelineCache(device, &cache_info, nullptr, &pipeline_cache) !=
+      VK_SUCCESS) {
+    pipeline_cache = VK_NULL_HANDLE;
+  }
 
   VkGraphicsPipelineCreateInfo pipeline_info{
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -611,8 +905,8 @@ VkPipeline Application::createGraphicsPipeline() {
       .layout = pipeline_layout,
       .renderPass = VK_NULL_HANDLE};
 
-  if (vkCreateGraphicsPipelines(device, nullptr, 1, &pipeline_info, nullptr,
-                                &pipeline) != VK_SUCCESS) {
+  if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &pipeline_info,
+                                nullptr, &pipeline) != VK_SUCCESS) {
     showError("Erro ao criar a pipeline.");
     return nullptr;
   }
@@ -672,17 +966,106 @@ bool Application::createCommandBuffers() {
   return true;
 }
 
-void Application::render() {
+uint32_t Application::loadMeshes(const NkMeshUploadDesc *descs, uint32_t count,
+                                 NkMeshHandle *out_handles) {
+  std::vector<uint32_t> v_offsets(count, 0);
+  std::vector<uint32_t> i_offsets(count, 0);
+  std::vector<uint32_t> v_bytes(count, 0);
+  std::vector<uint32_t> i_bytes(count, 0);
+
+  uint32_t valid_count{0};
+  for (uint32_t i{0}; i < count; ++i) {
+    out_handles[i] = NK_INVALID_MESH_HANDLE;
+    if (!descs[i].vertices || descs[i].vertex_count == 0 ||
+        !descs[i].indices || descs[i].index_count == 0) {
+      return valid_count;
+    }
+
+    v_bytes[i] =
+        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertex));
+    i_bytes[i] =
+        descs[i].index_count * static_cast<uint32_t>(sizeof(uint32_t));
+    if (!mega_buffer_.allocate_mesh(v_bytes[i], i_bytes[i], v_offsets[i],
+                                    i_offsets[i])) {
+      for (uint32_t k{0}; k < i; ++k) {
+        mega_buffer_.free_mesh(v_offsets[k], v_bytes[k], i_offsets[k],
+                               i_bytes[k]);
+      }
+      return 0;
+    }
+    ++valid_count;
+  }
+
+  uint64_t upload_timeline{0};
+  if (!transfer_staging_.upload_batch(descs, count, v_offsets.data(),
+                                      i_offsets.data(), mega_buffer_,
+                                      upload_timeline)) {
+    for (uint32_t i{0}; i < count; ++i) {
+      mega_buffer_.free_mesh(v_offsets[i], v_bytes[i], i_offsets[i],
+                             i_bytes[i]);
+    }
+    return 0;
+  }
+
+  for (uint32_t i{0}; i < count; ++i) {
+    const MeshDrawMeta hot{
+        .vertex_address = mega_buffer_.vertex_bda() + v_offsets[i],
+        .index_address = mega_buffer_.index_bda() + i_offsets[i],
+        .vertex_offset = v_offsets[i] / static_cast<uint32_t>(sizeof(NkVertex)),
+        .first_index = i_offsets[i] / static_cast<uint32_t>(sizeof(uint32_t)),
+        .index_count = descs[i].index_count,
+        .vertex_count = descs[i].vertex_count};
+    const MeshColdMeta cold{
+        .vertex_byte_offset = v_offsets[i],
+        .vertex_byte_size = v_bytes[i],
+        .index_byte_offset = i_offsets[i],
+        .index_byte_size = i_bytes[i],
+        .upload_timeline_value = upload_timeline};
+    out_handles[i] = mesh_slot_map_.allocate(hot, cold);
+  }
+
+  return count;
+}
+
+void Application::releaseMeshes(const NkMeshHandle *handles, uint32_t count) {
+  const uint64_t retire_timeline = next_signal_value;
+  for (uint32_t i{0}; i < count; ++i) {
+    PendingMeshRetirement ret{};
+    if (!mesh_slot_map_.retire(handles[i], ret)) {
+      continue;
+    }
+    if (deletion_ring_.full()) {
+      uint64_t completed{0};
+      vkGetSemaphoreCounterValue(device, timeline_semaphore, &completed);
+      flushDeletions(completed);
+      if (deletion_ring_.full()) {
+        vkDeviceWaitIdle(device);
+        flushDeletions(UINT64_MAX);
+      }
+    }
+    deletion_ring_.push(retire_timeline, ret);
+  }
+}
+
+bool Application::beginFrame(NkFrameWriteArena &out_arena) {
+  frame_begun = false;
+  if (width == 0 || height == 0) {
+    return false;
+  }
+
   if (require_swapchain_in_recreate) {
     vkDeviceWaitIdle(device);
-    destroySwapchain();
-    createSwapchain(width, height);
+    VkSwapchainKHR old_swapchain = swapchain;
+    destroySwapchain(false);
+    if (!createSwapchain(width, height, old_swapchain)) {
+      return false;
+    }
     require_swapchain_in_recreate = false;
   }
 
-  const uint32_t frame_resource_index = frame_index++ % max_frames_in_flight;
-  const uint64_t signal_value = next_signal_value++;
-  const uint64_t wait_value = signal_value - max_frames_in_flight;
+  const uint32_t frame_resource_index =
+      static_cast<uint32_t>(frame_index % max_frames_in_flight);
+  const uint64_t wait_value = next_signal_value - max_frames_in_flight;
 
   VkSemaphoreWaitInfo wait_info{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
                                 .semaphoreCount = 1,
@@ -690,11 +1073,36 @@ void Application::render() {
                                 .pValues = &wait_value};
   vkWaitSemaphores(device, &wait_info, UINT64_MAX);
 
-  FrameResources &res = frame_resources[frame_resource_index];
-  vkResetCommandPool(device, res.command_pool, 0);
+  uint64_t completed_timeline{0};
+  vkGetSemaphoreCounterValue(device, timeline_semaphore, &completed_timeline);
+  flushDeletions(completed_timeline);
 
-  VkSemaphore image_acquire_semaphore =
-      frame_resources[frame_resource_index].image_acquired_semaphore;
+  FrameResources &res = frame_resources[frame_resource_index];
+  out_arena = NkFrameWriteArena{
+      .instances = res.instance_arena.mapped_ptr,
+      .max_instances = res.instance_arena.max_instances,
+      ._pad = 0};
+  frame_begun = true;
+  return true;
+}
+
+void Application::submitFrame(const NkDrawBatch *batches,
+                              uint32_t batch_count) {
+  if (!frame_begun) {
+    return;
+  }
+  frame_begun = false;
+
+  const uint32_t frame_resource_index =
+      static_cast<uint32_t>(frame_index % max_frames_in_flight);
+  const uint64_t signal_value = next_signal_value;
+  FrameResources &res = frame_resources[frame_resource_index];
+
+  if (batch_count > 0 && batches) {
+    res.instance_arena.flush(vma_allocator, res.instance_arena.max_instances);
+  }
+
+  VkSemaphore image_acquire_semaphore = res.image_acquired_semaphore;
 
   uint32_t image_index = 0;
   VkResult acquire_result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
@@ -705,45 +1113,52 @@ void Application::render() {
     return;
   } else if (acquire_result == VK_SUBOPTIMAL_KHR) {
     require_swapchain_in_recreate = true;
+  } else if (acquire_result != VK_SUCCESS) {
+    return;
   }
+
+  ++frame_index;
+  ++next_signal_value;
+
+  vkResetCommandPool(device, res.command_pool, 0);
 
   VkCommandBufferBeginInfo cmd_begin_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
   vkBeginCommandBuffer(res.command_buffer, &cmd_begin_info);
 
-  std::vector<VkImageMemoryBarrier2> layout_barriers{
-      {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-       .srcAccessMask = 0,
-       .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-       .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-       .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-       .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-       .image = swapchain_images[image_index],
-       .subresourceRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                         .baseMipLevel = 0,
-                         .levelCount = 1,
-                         .baseArrayLayer = 0,
-                         .layerCount = 1
-
-       }},
-      {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-       .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-       .srcAccessMask = 0,
-       .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-       .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-       .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-       .newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-       .image = depth_image,
-       .subresourceRange{
-           .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
-           .baseMipLevel = 0,
-           .levelCount = 1,
-           .baseArrayLayer = 0,
-           .layerCount = 1,
-       }}};
+  std::array<VkImageMemoryBarrier2, 2> layout_barriers{
+      VkImageMemoryBarrier2{
+          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+          .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          .srcAccessMask = 0,
+          .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+          .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          .image = swapchain_images[image_index],
+          .subresourceRange{
+              .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+              .baseMipLevel = 0,
+              .levelCount = 1,
+              .baseArrayLayer = 0,
+              .layerCount = 1}},
+      VkImageMemoryBarrier2{
+          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+          .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+          .srcAccessMask = 0,
+          .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+          .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+          .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+          .newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+          .image = depth_image,
+          .subresourceRange{
+              .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+              .baseMipLevel = 0,
+              .levelCount = 1,
+              .baseArrayLayer = 0,
+              .layerCount = 1}}};
   VkDependencyInfo dependency_info{
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .imageMemoryBarrierCount = static_cast<uint32_t>(layout_barriers.size()),
@@ -774,6 +1189,8 @@ void Application::render() {
       .pColorAttachments = &color_attachment_info,
       .pDepthAttachment = &depth_attachment_info};
 
+  uint64_t max_upload_timeline{0};
+
   vkCmdBeginRendering(res.command_buffer, &rendering_info);
   {
     VkViewport viewport{.x = 0,
@@ -787,9 +1204,45 @@ void Application::render() {
         .extent{.width = swapchain_width, .height = swapchain_height}};
     vkCmdSetScissor(res.command_buffer, 0, 1, &scissor);
 
-    vkCmdBindPipeline(res.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      pipeline);
-    vkCmdDraw(res.command_buffer, 3, 1, 0, 0);
+    if (batch_count > 0 && batches) {
+      vkCmdBindPipeline(res.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        pipeline);
+
+      const NkPushConstants push_constants{
+          .instance_bda = res.instance_arena.bda, .reserved = 0};
+      vkCmdPushConstants(res.command_buffer, pipeline_layout,
+                         VK_SHADER_STAGE_VERTEX_BIT, 0,
+                         sizeof(NkPushConstants), &push_constants);
+
+      const VkBuffer mega_vb = mega_buffer_.vertex_buffer();
+      constexpr VkDeviceSize vb_offset{0};
+      vkCmdBindVertexBuffers(res.command_buffer, 0, 1, &mega_vb, &vb_offset);
+      vkCmdBindIndexBuffer(res.command_buffer, mega_buffer_.index_buffer(), 0,
+                           VK_INDEX_TYPE_UINT32);
+
+      for (uint32_t i{0}; i < batch_count; ++i) {
+        const NkDrawBatch &batch = batches[i];
+        if (batch.instance_count == 0 ||
+            batch.first_instance >= res.instance_arena.max_instances) {
+          continue;
+        }
+        const MeshDrawMeta *meta = mesh_slot_map_.resolve_hot(batch.mesh_handle);
+        if (!meta) {
+          continue;
+        }
+        const uint32_t clamped_instances = std::min(
+            batch.instance_count,
+            res.instance_arena.max_instances - batch.first_instance);
+        max_upload_timeline =
+            std::max(max_upload_timeline,
+                     mesh_slot_map_.upload_timeline(batch.mesh_handle));
+
+        vkCmdDrawIndexed(res.command_buffer, meta->index_count,
+                         clamped_instances, meta->first_index,
+                         static_cast<int32_t>(meta->vertex_offset),
+                         batch.first_instance);
+      }
+    }
   }
   vkCmdEndRendering(res.command_buffer);
 
@@ -816,24 +1269,40 @@ void Application::render() {
   vkCmdPipelineBarrier2(res.command_buffer, &present_dependency_info);
   vkEndCommandBuffer(res.command_buffer);
 
-  VkSemaphoreSubmitInfo image_acquire_wait_info{
-      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-      .semaphore = image_acquire_semaphore,
-      .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT};
-  std::vector<VkSemaphoreSubmitInfo> present_signal{
-      {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-       .semaphore = render_complete_semaphores[image_index],
-       .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT},
-      {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-       .semaphore = timeline_semaphore,
-       .value = signal_value,
-       .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
+  std::array<VkSemaphoreSubmitInfo, 2> wait_semaphores{
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = image_acquire_semaphore,
+          .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT},
+      VkSemaphoreSubmitInfo{}};
+  uint32_t wait_count{1};
+  if (max_upload_timeline > last_awaited_transfer_timeline) {
+    wait_semaphores[1] = VkSemaphoreSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = transfer_staging_.timeline_semaphore(),
+        .value = max_upload_timeline,
+        .stageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT};
+    wait_count = 2;
+    last_awaited_transfer_timeline = max_upload_timeline;
+  }
+
+  std::array<VkSemaphoreSubmitInfo, 2> present_signal{
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = render_complete_semaphores[image_index],
+          .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT},
+      VkSemaphoreSubmitInfo{
+          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+          .semaphore = timeline_semaphore,
+          .value = signal_value,
+          .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
   VkCommandBufferSubmitInfo command_submit_info{
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
       .commandBuffer = res.command_buffer};
   VkSubmitInfo2 submit_info{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-                            .waitSemaphoreInfoCount = 1,
-                            .pWaitSemaphoreInfos = &image_acquire_wait_info,
+                            .waitSemaphoreInfoCount = wait_count,
+                            .pWaitSemaphoreInfos = wait_semaphores.data(),
                             .commandBufferInfoCount = 1,
                             .pCommandBufferInfos = &command_submit_info,
                             .signalSemaphoreInfoCount =
@@ -850,5 +1319,16 @@ void Application::render() {
                                 .pImageIndices = &image_index,
                                 .pResults = nullptr};
 
-  vkQueuePresentKHR(gfx_queue, &present_info);
+  VkResult present_result = vkQueuePresentKHR(gfx_queue, &present_info);
+  if (present_result == VK_ERROR_OUT_OF_DATE_KHR ||
+      present_result == VK_SUBOPTIMAL_KHR) {
+    require_swapchain_in_recreate = true;
+  }
+}
+
+void Application::render() {
+  NkFrameWriteArena arena{};
+  if (beginFrame(arena)) {
+    submitFrame(nullptr, 0);
+  }
 }

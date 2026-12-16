@@ -1,14 +1,47 @@
-use std::env::{self};
-use std::path::Path;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn resolve_target_dir(out_dir: &Path) -> PathBuf {
+    // OUT_DIR is <target>/<profile>/build/<crate>-<hash>/out
+    out_dir
+        .ancestors()
+        .nth(3)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            let profile = env::var("PROFILE").unwrap();
+            let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+            Path::new(&manifest_dir).join("target").join(profile)
+        })
+}
+
+fn copy_shaders(src_dir: &Path, dst_dir: &Path) {
+    if !src_dir.exists() {
+        return;
+    }
+    fs::create_dir_all(dst_dir).expect("Falha ao criar diretório de shaders no target");
+    for entry in fs::read_dir(src_dir).expect("Falha ao listar diretório de shaders") {
+        let entry = entry.expect("Falha ao ler entrada de shader");
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("spv")
+            && let Some(file_name) = path.file_name()
+        {
+            fs::copy(&path, dst_dir.join(file_name))
+                .expect("Falha ao copiar shader .spv para target");
+        }
+    }
+}
+
 fn main() {
-    let _out_dir = env::var("OUT_DIR").unwrap();
-    let current_dir = std::env::current_dir().unwrap();
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let current_dir = env::current_dir().unwrap();
     let root_dir = current_dir.parent().unwrap();
     let build_dir = root_dir.join("build");
 
-    let vcpkg_root = env::var("VCPKG_ROOT").expect("A variável de ambiente VCPKG_ROOT não foi definida. Não somos adivinhadores, defina-a antes de compilar.");
+    let vcpkg_root = env::var("VCPKG_ROOT").expect(
+        "A variável de ambiente VCPKG_ROOT não foi definida. Defina-a antes de compilar.",
+    );
     let vcpkg_toolchain = format!("{}/scripts/buildsystems/vcpkg.cmake", vcpkg_root);
 
     let configure_status = Command::new("cmake")
@@ -19,6 +52,7 @@ fn main() {
             build_dir.to_str().unwrap(),
             "-G",
             "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_C_COMPILER=clang-cl",
             "-DCMAKE_CXX_COMPILER=clang-cl",
             &format!("-DCMAKE_TOOLCHAIN_FILE={}", vcpkg_toolchain),
@@ -29,20 +63,12 @@ fn main() {
     assert!(configure_status.success());
 
     let build_status = Command::new("cmake")
-        .args([
-            "--build",
-            build_dir.to_str().unwrap(),
-            "--config",
-            "Release",
-        ])
+        .args(["--build", build_dir.to_str().unwrap()])
         .status()
         .expect("Falha ao compilar a engine");
     assert!(build_status.success());
 
-    let profile = env::var("PROFILE").unwrap();
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let target_dir = Path::new(&manifest_dir).join("target").join(profile);
-
+    let target_dir = resolve_target_dir(&out_dir);
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let (prefix, extension) = if target_os == "windows" {
         ("", "dll")
@@ -54,14 +80,31 @@ fn main() {
     let sdl_lib = format!("{}SDL3.{}", prefix, extension);
 
     let nkrhuap_source = build_dir.join(&nkrhuap_lib);
-    if nkrhuap_source.exists() {
-        std::fs::copy(&nkrhuap_source, target_dir.join(&nkrhuap_lib)).unwrap();
+    assert!(
+        nkrhuap_source.exists(),
+        "Biblioteca compilada não encontrada em {}",
+        nkrhuap_source.display()
+    );
+    fs::copy(&nkrhuap_source, target_dir.join(&nkrhuap_lib))
+        .expect("Falha ao copiar nkrhuap para target");
+
+    let sdl_candidates = [
+        build_dir.join(&sdl_lib),
+        build_dir
+            .join("vcpkg_installed")
+            .join("x64-windows")
+            .join("bin")
+            .join(&sdl_lib),
+    ];
+    if let Some(sdl_source) = sdl_candidates.iter().find(|p| p.exists()) {
+        fs::copy(sdl_source, target_dir.join(&sdl_lib))
+            .expect("Falha ao copiar SDL3 para target");
     }
 
-    let sdl_source = build_dir.join(&sdl_lib);
-    if sdl_source.exists() {
-        std::fs::copy(&sdl_source, target_dir.join(&sdl_lib)).unwrap();
-    }
+    copy_shaders(
+        &build_dir.join("src").join("shaders"),
+        &target_dir.join("shaders"),
+    );
 
     println!(
         "cargo:rustc-link-search=native={}",
@@ -83,11 +126,12 @@ fn main() {
 
     println!("cargo:rustc-link-lib=dylib=nkrhuap");
 
-    //  No Linux, diz ao linker para embutir o diretório do binário como caminho de busca.
     if target_os == "linux" {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     }
 
     println!("cargo:rerun-if-changed=../src/");
+    println!("cargo:rerun-if-changed=../include/");
     println!("cargo:rerun-if-changed=../CMakeLists.txt");
+    println!("cargo:rerun-if-changed=../vcpkg.json");
 }

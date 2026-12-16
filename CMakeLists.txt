@@ -1,8 +1,13 @@
 cmake_minimum_required(VERSION 3.14)
 project(nkrhuap)
 
-find_package(sdl3 REQUIRED)
-find_package(Vulkan REQUIRED COMPONENTS volk shaderc_combined)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(NKRHUAP_STATIC_LTO "Build nkrhuap as static library with ThinLTO" OFF)
+
+find_package(Vulkan REQUIRED COMPONENTS volk)
 find_package(glm REQUIRED)
 
 # INICIO - COMPILAR HLSL PARA SPIR-V
@@ -30,14 +35,14 @@ foreach(SHADER IN LISTS SHADERS)
   set(SPV_FILE "${SHADER_OUTPUT_DIR}/${FILE_NAME}.spv")
 
   if(${FILE_NAME} MATCHES ".vert$")
-    set(PROFILE "vs_6_0")
+    set(PROFILE "vs_6_2")
   elseif(${FILE_NAME} MATCHES ".frag$")
-    set(PROFILE "ps_6_0")
+    set(PROFILE "ps_6_2")
   endif()
 
   add_custom_command(
     OUTPUT ${SPV_FILE}
-    COMMAND ${DXC_EXECUTABLE} -spirv -T ${PROFILE} -E main ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} -Fo ${SPV_FILE}
+    COMMAND ${DXC_EXECUTABLE} -spirv -fspv-target-env=vulkan1.3 -T ${PROFILE} -E main ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} -Fo ${SPV_FILE}
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}
     COMMENT "Compilando ${FILE_NAME}"
   )
@@ -48,33 +53,42 @@ endforeach()
 add_custom_target(CompileShaders ALL DEPENDS ${SPV_OUTPUTS})
 # FIM - COMPILAR HLSL PARA SPIR-V
 
-add_library(nkrhuap SHARED
+set(NKRHUAP_SOURCES
   "src/application.hpp"
   "src/application.cpp"
+  "src/gpu_memory.hpp"
+  "src/gpu_memory.cpp"
   "src/utils.hpp"
   "src/utils.cpp"
   "src/api_bridge.cpp"
 )
 
+if(NKRHUAP_STATIC_LTO)
+  add_library(nkrhuap STATIC ${NKRHUAP_SOURCES})
+  target_compile_options(nkrhuap PRIVATE -flto=thin)
+else()
+  add_library(nkrhuap SHARED ${NKRHUAP_SOURCES})
+  target_compile_definitions(nkrhuap PRIVATE BUILD_DLL)
+endif()
+
 target_include_directories(nkrhuap PUBLIC
-include
+  include
 )
 
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-if(MSVC)
-  target_compile_options(nkrhuap PRIVATE /std:c++23)
-endif()
+target_compile_features(nkrhuap PRIVATE cxx_std_23)
 
 add_dependencies(nkrhuap CompileShaders)
 
-target_compile_definitions(nkrhuap PRIVATE BUILD_DLL)
+if(WIN32)
+  target_compile_definitions(nkrhuap PRIVATE
+    VK_USE_PLATFORM_WIN32_KHR
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+  )
+endif()
 
 target_link_libraries(nkrhuap PRIVATE
-  Vulkan::Vulkan
+  Vulkan::Headers
   Vulkan::volk
-  Vulkan::shaderc_combined
-  SDL3::SDL3
   glm::glm
 )

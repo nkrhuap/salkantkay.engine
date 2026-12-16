@@ -7,50 +7,82 @@
 </div>
 
 ## Tese
-- Layouts contíguos e amigáveis ao cache L1/L2/L3, seguindo os principios de Data-Oriented Design e ademais ideias que circulam a Computação de Alto Desempenho;
-- Ausência de vtables no loop de renderização, uso de metaprogramação em C++ e tipos de tamanho estático;
-- Assimetria Temporal CPU-GPU, Ownership tipada, RAII de custo zero e Deferred Deletion.
+- Layouts contíguos e amigáveis ao cache L1/L2/L3 (SoA Hot/Cold Split), seguindo princípios de Data-Oriented Design e Computação de Alto Desempenho;
+- Zero alocações de heap e zero vtables no loop crítico de renderização; uso de metaprogramação em C++23 e tipos POD estáticos validados na fronteira ABI;
+- GPU-Driven Rendering com **Mega-Buffer**, **Buffer Device Address (BDA)**, **Multi-Draw Indirect** (`vkCmdDrawIndexedIndirectCount`) e **Compute Culling**;
+- Assimetria Temporal CPU-GPU com **Topologia Multi-Queue** (`Transfer DMA`, `Async Compute`, `Graphics`), **Timeline Semaphores** e **Zero-Copy ReBAR / Write-Combined Staging**;
+- Ownership tipada em Rust (`SdlWindow`, `Engine`, handles geracionais), liberação em lote (*Batch Drop*) e *Deferred Deletion* em ring buckets de custo constante $O(1)$.
 
 ## Arquitetura
-1. O Núcleo Gráfico (`nkrhuap engine`): Em C++23, focado em hardware, controle fino de memória e ausência total de código legado, usando o que há de mais moderno no Vulkan 1.4;
-2. O Jogo (`salkantkay`): Em Rust, projetado para conter a lógica de gameplay, ciclo de vida e gerenciamento seguro de estado.
+1. O Núcleo Gráfico (`nkrhuap engine`): Em C++23 e Vulkan 1.4 puro (via `volk` + `VMA` + WSI nativo, sem acoplamento com SDL3), focado em hardware, controle fino de memória e execução assíncrona em GPU;
+2. O Jogo (`salkantkay`): Em Rust, responsável pela janela/eventos (`sdl3-sys`), lógica de gameplay, ECS e gerenciamento seguro de ciclo de vida via RAII.
 
 ### Objetivo a ser atingido
 ```mermaid
 flowchart TD
-    subgraph RustFrontend["Rust (salkantkay)"]
-        Scene["Game State / Scene / ECS"]
-        Handle["MeshHandle (Possui ID + impl Drop)"]
-        Batch["Array Contíguo de Instâncias<br/>[InstanceData; N]"]
-        DropCall["Drop::drop() -> Dispara FFI Release"]
+    subgraph RustFrontend["Rust Frontend (salkantkay)"]
+        Scene["Game State / Scene / ECS (SoA)"]
+        Win["SdlWindow (SDL3 + Handle Nativo OS)"]
+        Handle["MeshHandle (u64 GenHandle + Batch Drop)"]
+        WriteSlice["WriteOnlyFrameSlice<br/>(Escrita Sequencial Zero-Copy em ReBAR/WC)"]
     end
 
-    subgraph FFI["Fronteira C ABI (nkrhuap_api.hpp)"]
-        F1["nkrhuap_load_mesh(data) -> uint32_t ID"]
-        F2["nkrhuap_release_mesh(uint32_t ID)"]
-        F3["nkrhuap_submit_frame(*const InstanceData, count)"]
+    subgraph FFI["Fronteira C ABI (nkrhuap_api.hpp)<br/>Dev: DLL | Prod: staticlib + ThinLTO"]
+        F0["nkrhuap_create_app(EngineInitDesc*) / nkrhuap_resize"]
+        F1["nkrhuap_begin_frame() -> FrameWriteArena"]
+        F2["nkrhuap_submit_frame(delta_count)"]
+        F3["nkrhuap_queue_mesh_uploads(batch)"]
+        F4["nkrhuap_release_meshes(const u64* ids, count)"]
     end
 
     subgraph CPPEngine["C++23 Core (nkrhuap-engine)"]
-        SlotMap["Catálogo de Buffers (Dense SlotMap)<br/>ID -> VkBuffer + VmaAllocation"]
-        Timeline["Vulkan 1.4 Timeline Semaphore<br/>(Marca progresso do hardware)"]
-        DeletionQueue["Deferred Deletion Queue<br/>(Buffer liberado quando Semaphore >= frame)"]
-        VkRender["Dynamic Rendering Pipeline<br/>(Lê buffers direto da VRAM)"]
+        SlotMap["Generational SoA SlotMap<br/>Hot: BDA + DrawMeta | Cold: VmaAllocation"]
+        MegaBuf["Mega-Buffer (VRAM) + Ring Staging (WC/ReBAR)"]
+        Queues["Multi-Queue Timeline (Vulkan 1.4):<br/>Transfer DMA | Async Compute | Graphics"]
+        Compute["Compute Pass: Frustum/Hi-Z Culling + ML<br/>Emite VkDrawIndexedIndirectCommand"]
+        DelQ["Fixed-Size Ring Deletion Buckets<br/>(Sem heap alloc, flush via Timeline >= frame)"]
+        VkRender["Dynamic Rendering + MDI<br/>(vkCmdDrawIndexedIndirectCount + BDA)"]
     end
 
-    Handle -->|Alocação inicial| F1
-    F1 -->|Aloca VMA e registra no índice| SlotMap
-    
-    Handle -.->|Ao sair de escopo| DropCall
-    DropCall --> F2
-    F2 -->|Agenda liberação segura| DeletionQueue
-    Timeline -->|Valida frame concluído| DeletionQueue
-    DeletionQueue -->|vmaDestroyBuffer físico| SlotMap
+    Win -->|HWND / WSI Nativo| F0
+    Scene -->|Dirty transforms| WriteSlice
+    F1 -->|Ptr mapeado| WriteSlice
+    WriteSlice --> F2
 
-    Scene -->|Gera instâncias| Batch
-    Batch -->|Zero-Copy / Slice Pointer| F3
-    F3 -->|Resolve IDs no SlotMap| VkRender
+    Handle -->|Upload em lote| F3 --> Queues
+    Queues -->|Transfer Timeline| MegaBuf
+    Handle -.->|Batch Drop| F4 --> DelQ
+
+    F2 --> Compute
+    SlotMap --> Compute & VkRender
+    Compute -->|Indirect Buffer| VkRender
+    Queues -->|Valida frame concluído| DelQ
+    DelQ -->|Libera slot/sub-bloco| SlotMap
 ```
+
+## Histórico e Roadmap de Implementação
+
+### Concluído
+- [x] **Consolidação do FFI-Binding (`nkrhuap` ↔ `salkantkay`):**
+  - Posse da janela `SDL3` e loop de eventos transferidos para o Rust (`sdl3-sys` + `SdlWindow` RAII em `salkantkay/src/window.rs`).
+  - Desacoplamento total da `SDL3` no núcleo C++: extração de `HWND`/`HINSTANCE` no Rust via `SDL_GetWindowProperties` e criação nativa de `VkSurfaceKHR` (`vkCreateWin32SurfaceKHR`).
+  - Adição de `nkrhuap_resize`, tratamento de janela minimizada (`0x0`), correção de deadlock no `timeline_semaphore` em `VK_ERROR_OUT_OF_DATE_KHR`, guarda de `shutdown()` e resolução de `.spv` relativa ao diretório do executável.
+- [x] **Fase 1 — Correções Vulkan 1.4, Multi-Queue e Zero-Alloc no Loop Crítico:**
+  - Remoção de `vulkan-1.lib` estático (`VK_NO_PROTOTYPES` + `volkLoadDevice(device)`), suporte a `NKRHUAP_STATIC_LTO` no `CMakeLists.txt`.
+  - Habilitação de `bufferDeviceAddress`, `drawIndirectCount`, `descriptorIndexing`, `scalarBlockLayout`, `maintenance4` e features Vulkan 1.4 (`pushDescriptor`, `dynamicRenderingLocalRead`, `maintenance5/6`).
+  - Descoberta de filas dedicadas (`Graphics`, `Async Compute`, `Transfer DMA`) com fallback determinístico e detecção de ReBAR (`DEVICE_LOCAL | HOST_VISIBLE`).
+  - Eliminação de `std::vector` no `render()`, adição de `VkPipelineCache`, swapchain com `oldSwapchain` e preferência por `MAILBOX_KHR`.
+
+### Em Progresso / Próximas Fases
+- [ ] **Fase 2 — Infraestrutura Zero-Copy, Mega-Buffer e Memória:**
+  - `Generational SoA SlotMap` (`u64` handle `index | generation`, separação Hot `MeshDrawMeta` / Cold `MeshColdMeta`).
+  - `DeletionRing` de capacidade fixa sem alocação de heap, sincronizado por `timeline_semaphore`.
+  - `Mega-Buffer` (Vertex/Index em VRAM com `VkDeviceAddress`) + `RingStagingBuffer` com upload assíncrono na `transfer_queue`.
+  - FFI Zero-Copy ReBAR/WC (`nkrhuap_begin_frame` / `nkrhuap_submit_frame` / `nkrhuap_load_meshes` / `nkrhuap_release_meshes`), `WriteOnlyFrameSlice` no Rust e `static_assert`/`const assert!` de ABI (`NkGpuInstance` de 64 bytes).
+- [ ] **Fase 3 — GPU-Driven Rendering, Async Compute ML e ThinLTO:**
+  - Compute culling (Frustum/Hi-Z) emitindo `VkDrawIndexedIndirectCommand` + `vkCmdDrawIndexedIndirectCount`.
+  - Sobreposição de cargas de ML/simulação na `compute_queue` via Timeline Semaphores.
+  - Perfil `staticlib` com Cross-Language ThinLTO (`clang-cl -flto=thin` + `rustc -Clinker-plugin-lto`).
 
 ## Build e Run
 **Pré-requisitos:**

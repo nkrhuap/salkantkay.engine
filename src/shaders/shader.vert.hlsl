@@ -1,23 +1,44 @@
+struct VSInput {
+    float3 Position : POSITION0;
+    float3 Color    : COLOR0;
+};
+
 struct VSOutput {
     float4 Position : SV_Position;
-    float3 Color : COLOR0;
+    float3 Color    : COLOR0;
 };
 
-static const float3 positions[3] = {
-    float3( 0.0, -0.5, 0.0),
-    float3(-0.5,  0.5, 0.0),
-    float3( 0.5,  0.5, 0.0)
+struct NkGpuInstance {
+    float4 transform_row0;
+    float4 transform_row1;
+    float4 transform_row2;
+    uint64_t mesh_handle;
+    uint material_id;
+    uint flags;
 };
 
-static const float3 colors[3] = {
-    float3(1.0, 0.0, 0.0),
-    float3(0.0, 1.0, 0.0),
-    float3(0.0, 0.0, 1.0)
+struct PushConstants {
+    uint64_t instance_bda;
+    uint64_t reserved;
 };
 
-VSOutput main(uint VertexIndex : SV_VertexID) {
+[[vk::push_constant]]
+PushConstants pc;
+
+VSOutput main(VSInput input, uint instId : SV_InstanceID) {
+    NkGpuInstance inst = vk::RawBufferLoad<NkGpuInstance>(
+        pc.instance_bda + (uint64_t)instId * 64
+    );
+
+    float4 local_pos = float4(input.Position, 1.0);
+    float3 world_pos = float3(
+        dot(inst.transform_row0, local_pos),
+        dot(inst.transform_row1, local_pos),
+        dot(inst.transform_row2, local_pos)
+    );
+
     VSOutput output;
-    output.Position = float4(positions[VertexIndex], 1.0);
-    output.Color = colors[VertexIndex];
+    output.Position = float4(world_pos, 1.0);
+    output.Color = input.Color;
     return output;
-  }
+}

@@ -1,12 +1,29 @@
 #include "application.hpp"
 #include "nkrhuap_api.hpp"
-#include <SDL3/SDL.h>
+
+#include <cstddef>
+
+// Compile-time ABI layout verification against Rust #[repr(C)] bindings.
+static_assert(sizeof(NkVertex) == 24);
+static_assert(alignof(NkVertex) == 4);
+static_assert(sizeof(NkGpuInstance) == 64);
+static_assert(alignof(NkGpuInstance) == 8);
+static_assert(offsetof(NkGpuInstance, mesh_handle) == 48);
+static_assert(offsetof(NkGpuInstance, material_id) == 56);
+static_assert(offsetof(NkGpuInstance, flags) == 60);
+static_assert(sizeof(NkMeshUploadDesc) == 24);
+static_assert(sizeof(NkDrawBatch) == 16);
+static_assert(sizeof(NkFrameWriteArena) == 16);
 
 extern "C" {
 
-NK_EXPORT Application *nkrhuap_create_app() {
+NK_EXPORT Application *nkrhuap_create_app(const EngineInitDesc *desc) {
+  if (!desc || !desc->window_handle) {
+    return nullptr;
+  }
+
   Application *app = new Application();
-  if (!app->initialize()) {
+  if (!app->initialize(*desc)) {
     app->shutdown();
     delete app;
     return nullptr;
@@ -14,17 +31,44 @@ NK_EXPORT Application *nkrhuap_create_app() {
   return app;
 }
 
-NK_EXPORT bool nkrhuap_poll_events(Application *app) {
-  if (!app)
-    return false;
-
-  SDL_Event event{0};
-  while (SDL_PollEvent(&event)) {
-    if (event.type == SDL_EVENT_QUIT) {
-      return false;
-    }
+NK_EXPORT void nkrhuap_resize(Application *app, uint32_t width, uint32_t height) {
+  if (app) {
+    app->resize(width, height);
   }
-  return true;
+}
+
+NK_EXPORT uint32_t nkrhuap_load_meshes(Application *app,
+                                       const NkMeshUploadDesc *descs,
+                                       uint32_t count,
+                                       NkMeshHandle *out_handles) {
+  if (!app || !descs || !out_handles || count == 0) {
+    return 0;
+  }
+  return app->loadMeshes(descs, count, out_handles);
+}
+
+NK_EXPORT void nkrhuap_release_meshes(Application *app,
+                                      const NkMeshHandle *handles,
+                                      uint32_t count) {
+  if (app && handles && count > 0) {
+    app->releaseMeshes(handles, count);
+  }
+}
+
+NK_EXPORT bool nkrhuap_begin_frame(Application *app,
+                                   NkFrameWriteArena *out_arena) {
+  if (!app || !out_arena) {
+    return false;
+  }
+  return app->beginFrame(*out_arena);
+}
+
+NK_EXPORT void nkrhuap_submit_frame(Application *app,
+                                    const NkDrawBatch *batches,
+                                    uint32_t batch_count) {
+  if (app) {
+    app->submitFrame(batches, batch_count);
+  }
 }
 
 NK_EXPORT void nkrhuap_render_frame(Application *app) {
