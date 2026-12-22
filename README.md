@@ -90,7 +90,7 @@ flowchart TD
 - C++23
 - Rust toolchain
 - CMake and Ninja
-- Vulkan SDK (v1.14)
+- Vulkan SDK (v1.4)
 - DXC (É o DirectX Shader Compiler)
 
 ```bash
