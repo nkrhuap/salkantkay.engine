@@ -44,6 +44,13 @@ fn main() {
     );
     let vcpkg_toolchain = format!("{}/scripts/buildsystems/vcpkg.cmake", vcpkg_root);
 
+    let static_lto = env::var_os("CARGO_FEATURE_STATIC_LTO").is_some();
+    let static_lto_arg = if static_lto {
+        "-DNKRHUAP_STATIC_LTO=ON"
+    } else {
+        "-DNKRHUAP_STATIC_LTO=OFF"
+    };
+
     let configure_status = Command::new("cmake")
         .args([
             "-S",
@@ -55,6 +62,7 @@ fn main() {
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_C_COMPILER=clang-cl",
             "-DCMAKE_CXX_COMPILER=clang-cl",
+            static_lto_arg,
             &format!("-DCMAKE_TOOLCHAIN_FILE={}", vcpkg_toolchain),
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
         ])
@@ -79,14 +87,16 @@ fn main() {
     let nkrhuap_lib = format!("{}nkrhuap.{}", prefix, extension);
     let sdl_lib = format!("{}SDL3.{}", prefix, extension);
 
-    let nkrhuap_source = build_dir.join(&nkrhuap_lib);
-    assert!(
-        nkrhuap_source.exists(),
-        "Biblioteca compilada não encontrada em {}",
-        nkrhuap_source.display()
-    );
-    fs::copy(&nkrhuap_source, target_dir.join(&nkrhuap_lib))
-        .expect("Falha ao copiar nkrhuap para target");
+    if !static_lto {
+        let nkrhuap_source = build_dir.join(&nkrhuap_lib);
+        assert!(
+            nkrhuap_source.exists(),
+            "Biblioteca compilada não encontrada em {}",
+            nkrhuap_source.display()
+        );
+        fs::copy(&nkrhuap_source, target_dir.join(&nkrhuap_lib))
+            .expect("Falha ao copiar nkrhuap para target");
+    }
 
     let sdl_candidates = [
         build_dir.join(&sdl_lib),
@@ -124,7 +134,11 @@ fn main() {
         }
     }
 
-    println!("cargo:rustc-link-lib=dylib=nkrhuap");
+    if static_lto {
+        println!("cargo:rustc-link-lib=static=nkrhuap");
+    } else {
+        println!("cargo:rustc-link-lib=dylib=nkrhuap");
+    }
 
     if target_os == "linux" {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");

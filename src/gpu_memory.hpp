@@ -59,6 +59,27 @@ struct PendingMeshRetirement {
   uint32_t index_byte_size{0};
 };
 
+// Phase 3A: transient resource retirement payloads for non-stalling resize
+// (depth images, Hi-Z pyramids, 3D volumes, shadow cascades, LUTs, swapchains).
+struct PendingImageRetirement {
+  VkImage image{VK_NULL_HANDLE};
+  VkImageView view{VK_NULL_HANDLE};
+  VmaAllocation allocation{nullptr};
+};
+
+struct PendingBufferRetirement {
+  VkBuffer buffer{VK_NULL_HANDLE};
+  VmaAllocation allocation{nullptr};
+};
+
+struct PendingSwapchainRetirement {
+  static constexpr uint32_t max_images{8};
+  VkSwapchainKHR swapchain{VK_NULL_HANDLE};
+  std::array<VkImageView, max_images> views{};
+  std::array<VkSemaphore, max_images> semaphores{};
+  uint32_t count{0};
+};
+
 // Coalescing free-list sub-allocator over a contiguous Mega-Buffer byte range.
 class FreeListAllocator {
 public:
@@ -100,9 +121,28 @@ struct MeshColdMeta {
   bool alive{false};
 };
 
+// Separate SoA culling bounds (16 bytes: 4 entries per 64-byte L1 cache line).
+struct alignas(16) MeshBounds {
+  float center[3]{0.0f, 0.0f, 0.0f};
+  float radius{0.0f};
+};
+static_assert(sizeof(MeshBounds) == 16);
+
+// GPU-resident mesh descriptor for compute culling (32 bytes: 2 per cache line).
+struct alignas(32) GpuMeshRecord {
+  float bound_center[3]{0.0f, 0.0f, 0.0f};
+  float bound_radius{0.0f};
+  uint32_t vertex_offset{0};
+  uint32_t first_index{0};
+  uint32_t index_count{0};
+  uint32_t _pad{0};
+};
+static_assert(sizeof(GpuMeshRecord) == 32);
+
 // Generational SoA SlotMap: packed u64 handle (upper 32-bit gen | lower 32-bit index).
 class MeshSlotMap {
   std::vector<MeshDrawMeta> hot_;
+  std::vector<MeshBounds> bounds_;
   std::vector<MeshColdMeta> cold_;
   std::vector<uint32_t> free_indices_;
 
@@ -120,8 +160,11 @@ public:
     return (static_cast<uint64_t>(generation) << 32) | static_cast<uint64_t>(index);
   }
 
-  [[nodiscard]] NkMeshHandle allocate(const MeshDrawMeta &hot, const MeshColdMeta &cold);
+  [[nodiscard]] NkMeshHandle allocate(const MeshDrawMeta &hot,
+                                      const MeshBounds &bounds,
+                                      const MeshColdMeta &cold);
   [[nodiscard]] const MeshDrawMeta *resolve_hot(NkMeshHandle handle) const noexcept;
+  [[nodiscard]] const MeshBounds *resolve_bounds(NkMeshHandle handle) const noexcept;
   [[nodiscard]] uint64_t upload_timeline(NkMeshHandle handle) const noexcept;
   bool retire(NkMeshHandle handle, PendingMeshRetirement &out_retirement) noexcept;
   void recycle_slot(uint32_t index);
@@ -224,4 +267,44 @@ struct FrameInstanceArena {
   bool initialize(VkDevice device, VmaAllocator allocator, uint32_t capacity_instances);
   void shutdown(VmaAllocator allocator);
   void flush(VmaAllocator allocator, uint32_t instance_count) const;
+};
+
+// Persistent mapped per-frame constants (camera, frustum, fade, WeatherProfile).
+struct FrameConstantsArena {
+  VkBuffer buffer{VK_NULL_HANDLE};
+  VmaAllocation allocation{nullptr};
+  NkFrameConstants *mapped_ptr{nullptr};
+  VkDeviceAddress bda{0};
+
+  bool initialize(VkDevice device, VmaAllocator allocator);
+  void shutdown(VmaAllocator allocator);
+  void write(VmaAllocator allocator, const NkFrameConstants &constants) const;
+};
+
+// GPU-resident table of GpuMeshRecord entries indexed by MeshSlotMap slot index.
+struct MeshMetaTable {
+  VkBuffer buffer{VK_NULL_HANDLE};
+  VmaAllocation allocation{nullptr};
+  GpuMeshRecord *mapped_ptr{nullptr};
+  VkDeviceAddress bda{0};
+  uint32_t capacity{0};
+
+  bool initialize(VkDevice device, VmaAllocator allocator, uint32_t max_meshes);
+  void shutdown(VmaAllocator allocator);
+  void write_record(VmaAllocator allocator, uint32_t slot_index,
+                    const GpuMeshRecord &record) const;
+};
+
+// Per-frame GPU indirect command + draw count buffers for vkCmdDrawIndexedIndirectCount.
+struct IndirectDrawBuffers {
+  VkBuffer commands_buffer{VK_NULL_HANDLE};
+  VmaAllocation commands_alloc{nullptr};
+  VkBuffer count_buffer{VK_NULL_HANDLE};
+  VmaAllocation count_alloc{nullptr};
+  uint32_t max_commands{0};
+
+  bool initialize(VkDevice device, VmaAllocator allocator,
+                  const uint32_t *queue_families, uint32_t queue_family_count,
+                  uint32_t max_cmds);
+  void shutdown(VmaAllocator allocator);
 };

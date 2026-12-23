@@ -20,6 +20,8 @@ endif()
 set(SHADERS
   src/shaders/shader.vert.hlsl
   src/shaders/shader.frag.hlsl
+  src/shaders/shader_fade.frag.hlsl
+  src/shaders/cull.comp.hlsl
 )
 
 set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/src/shaders")
@@ -38,6 +40,8 @@ foreach(SHADER IN LISTS SHADERS)
     set(PROFILE "vs_6_2")
   elseif(${FILE_NAME} MATCHES ".frag$")
     set(PROFILE "ps_6_2")
+  elseif(${FILE_NAME} MATCHES ".comp$")
+    set(PROFILE "cs_6_2")
   endif()
 
   add_custom_command(
@@ -65,7 +69,12 @@ set(NKRHUAP_SOURCES
 
 if(NKRHUAP_STATIC_LTO)
   add_library(nkrhuap STATIC ${NKRHUAP_SOURCES})
-  target_compile_options(nkrhuap PRIVATE -flto=thin)
+  target_compile_definitions(nkrhuap PUBLIC NKRHUAP_STATIC)
+  if(MSVC)
+    target_compile_options(nkrhuap PRIVATE /clang:-flto=thin)
+  else()
+    target_compile_options(nkrhuap PRIVATE -flto=thin)
+  endif()
 else()
   add_library(nkrhuap SHARED ${NKRHUAP_SOURCES})
   target_compile_definitions(nkrhuap PRIVATE BUILD_DLL)

@@ -62,6 +62,8 @@ flowchart TD
 
 ## Histórico e Roadmap de Implementação
 
+> Registro técnico detalhado: [docs/ARCHITECTURE_LOG.md](docs/ARCHITECTURE_LOG.md)
+
 ### Concluído
 - [x] **Consolidação do FFI-Binding (`nkrhuap` ↔ `salkantkay`):**
   - Posse da janela `SDL3` e loop de eventos transferidos para o Rust (`sdl3-sys` + `SdlWindow` RAII em `salkantkay/src/window.rs`).
@@ -72,17 +74,18 @@ flowchart TD
   - Habilitação de `bufferDeviceAddress`, `drawIndirectCount`, `descriptorIndexing`, `scalarBlockLayout`, `maintenance4` e features Vulkan 1.4 (`pushDescriptor`, `dynamicRenderingLocalRead`, `maintenance5/6`).
   - Descoberta de filas dedicadas (`Graphics`, `Async Compute`, `Transfer DMA`) com fallback determinístico e detecção de ReBAR (`DEVICE_LOCAL | HOST_VISIBLE`).
   - Eliminação de `std::vector` no `render()`, adição de `VkPipelineCache`, swapchain com `oldSwapchain` e preferência por `MAILBOX_KHR`.
-
-### Em Progresso / Próximas Fases
-- [ ] **Fase 2 — Infraestrutura Zero-Copy, Mega-Buffer e Memória:**
-  - `Generational SoA SlotMap` (`u64` handle `index | generation`, separação Hot `MeshDrawMeta` / Cold `MeshColdMeta`).
+- [x] **Fase 2 — Infraestrutura Zero-Copy, Mega-Buffer e Memória:**
+  - `Generational SoA SlotMap` (`u64` handle `index | generation`, separação Hot `MeshDrawMeta` 32B / Cold `MeshColdMeta`) em `src/gpu_memory.hpp`.
   - `DeletionRing` de capacidade fixa sem alocação de heap, sincronizado por `timeline_semaphore`.
-  - `Mega-Buffer` (Vertex/Index em VRAM com `VkDeviceAddress`) + `RingStagingBuffer` com upload assíncrono na `transfer_queue`.
-  - FFI Zero-Copy ReBAR/WC (`nkrhuap_begin_frame` / `nkrhuap_submit_frame` / `nkrhuap_load_meshes` / `nkrhuap_release_meshes`), `WriteOnlyFrameSlice` no Rust e `static_assert`/`const assert!` de ABI (`NkGpuInstance` de 64 bytes).
-- [ ] **Fase 3 — GPU-Driven Rendering, Async Compute ML e ThinLTO:**
-  - Compute culling (Frustum/Hi-Z) emitindo `VkDrawIndexedIndirectCommand` + `vkCmdDrawIndexedIndirectCount`.
-  - Sobreposição de cargas de ML/simulação na `compute_queue` via Timeline Semaphores.
-  - Perfil `staticlib` com Cross-Language ThinLTO (`clang-cl -flto=thin` + `rustc -Clinker-plugin-lto`).
+  - `Mega-Buffer` (Vertex 64 MB / Index 32 MB em VRAM com `VkDeviceAddress`) + `RingStagingTransfer` (16 MB) com upload assíncrono na `transfer_queue`.
+  - FFI Zero-Copy ReBAR/WC (`nkrhuap_begin_frame` / `nkrhuap_submit_frame` / `nkrhuap_load_meshes` / `nkrhuap_release_meshes`), `WriteOnlyFrameSlice` e *Batch Drop* no Rust, shaders `vs_6_2` com `vk::RawBufferLoad` e `static_assert`/`const assert!` de ABI (`NkGpuInstance` de 64 bytes).
+
+### Próximas Fases
+- [ ] **Fase 3 — GPU-Driven Rendering, Async Compute e ThinLTO:**
+  - *Compute culling* (Frustum e Hi-Z em *Reversed-Z* com compactação por subgrupo) emitindo `VkDrawIndexedIndirectCommand` + `vkCmdDrawIndexedIndirectCount`.
+  - Sobreposição de cargas em `compute_queue` via `Timeline Semaphores` dedicados e handoffs seguros (`transfer` → `compute` → `graphics`, QFOT explícito em imagens `EXCLUSIVE`).
+  - Perfil `staticlib` com Cross-Language ThinLTO (`clang-cl` + `rustc -Clinker-plugin-lto` + `lld-link`).
+  - Ponte de extensão visual/dados sem quebra da Fase 2: `WeatherProfile` POD via ReBAR/`RingStagingTransfer` (`frame_constants_bda`), bitfield de flags em `NkGpuInstance` (64 B), *near-plane / camera-distance fade* para câmera em 3ª pessoa com *lock-on* e extensão do `DeletionRing` para recursos transientes em `nkrhuap_resize` (volumes 3D, cascatas de sombra, LUTs e swapchain antiga).
 
 ## Build e Run
 **Pré-requisitos:**

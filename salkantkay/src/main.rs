@@ -2,10 +2,11 @@ mod ffi;
 mod window;
 
 use ffi::{
-    Application, EngineInitDesc, NK_INVALID_MESH_HANDLE, NkDrawBatch, NkFrameWriteArena,
-    NkGpuInstance, NkMeshHandle, NkMeshUploadDesc, NkVertex, nkrhuap_begin_frame,
-    nkrhuap_create_app, nkrhuap_destroy_app, nkrhuap_load_meshes, nkrhuap_release_meshes,
-    nkrhuap_resize, nkrhuap_submit_frame,
+    Application, EngineInitDesc, NK_INVALID_MESH_HANDLE, NkFrameConstants, NkFrameWriteArena,
+    NkGpuInstance, NkMeshHandle, NkMeshUploadDesc, NkVertex, NkWeatherProfile,
+    nkrhuap_begin_frame, nkrhuap_create_app, nkrhuap_destroy_app, nkrhuap_load_meshes,
+    nkrhuap_release_meshes, nkrhuap_resize, nkrhuap_set_frame_constants,
+    nkrhuap_submit_frame_indirect,
 };
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -90,8 +91,8 @@ impl Engine {
     fn load_mesh(&self, vertices: &[NkVertex], indices: &[u32]) -> Option<MeshHandle> {
         let desc = NkMeshUploadDesc {
             vertices: vertices.as_ptr(),
-            vertex_count: u32::try_from(vertices.len()).ok()?,
             indices: indices.as_ptr(),
+            vertex_count: u32::try_from(vertices.len()).ok()?,
             index_count: u32::try_from(indices.len()).ok()?,
         };
         let mut handle = NK_INVALID_MESH_HANDLE;
@@ -139,14 +140,12 @@ impl Engine {
         })
     }
 
-    fn submit_frame(&mut self, batches: &[NkDrawBatch]) {
-        unsafe {
-            nkrhuap_submit_frame(
-                self.app.as_ptr(),
-                batches.as_ptr(),
-                batches.len() as u32,
-            );
-        }
+    fn set_frame_constants(&self, constants: &NkFrameConstants) {
+        unsafe { nkrhuap_set_frame_constants(self.app.as_ptr(), constants) };
+    }
+
+    fn submit_frame_indirect(&mut self, instance_count: u32) {
+        unsafe { nkrhuap_submit_frame_indirect(self.app.as_ptr(), instance_count) };
     }
 }
 
@@ -238,7 +237,24 @@ fn main() {
 
         if let Some(mut arena) = engine.begin_frame() {
             let t = start_time.elapsed().as_secs_f32();
-            let first = arena.written_count();
+            let frame_constants = NkFrameConstants {
+                view_proj: [
+                    1.0, 0.0, 0.0, 0.0, //
+                    0.0, 1.0, 0.0, 0.0, //
+                    0.0, 0.0, 1.0, 0.0, //
+                    0.0, 0.0, 0.0, 1.0, //
+                ],
+                frustum_planes: [[0.0; 4]; 6],
+                camera_pos_exposure: [0.0, 0.0, -2.0, 1.0],
+                fade_params: [0.4, 1.2, t, 0.0],
+                weather: NkWeatherProfile {
+                    sun_dir_intensity: [0.3, -0.8, 0.5, 1.0],
+                    sun_color_fog_density: [1.0, 0.96, 0.9, 0.01],
+                    fog_color_cloud_cover: [0.6, 0.7, 0.85, 0.2],
+                    wind_dir_speed_wetness: [1.0, 0.0, 2.0, 0.0],
+                },
+            };
+            engine.set_frame_constants(&frame_constants);
 
             let m0 = affine_transform_2d(t * 0.8, 0.65, -0.35, 0.0);
             arena.push(NkGpuInstance {
@@ -260,13 +276,8 @@ fn main() {
                 flags: 0,
             });
 
-            let count = arena.written_count() - first;
-            let batch = [NkDrawBatch {
-                mesh_handle: triangle_mesh.id(),
-                first_instance: first,
-                instance_count: count,
-            }];
-            engine.submit_frame(&batch);
+            let instance_count = arena.written_count();
+            engine.submit_frame_indirect(instance_count);
         }
     }
 

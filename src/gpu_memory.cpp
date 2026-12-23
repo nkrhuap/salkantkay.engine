@@ -93,11 +93,13 @@ void FreeListAllocator::free(uint32_t offset, uint32_t size) {
 
 void MeshSlotMap::reserve(size_t capacity) {
   hot_.reserve(capacity);
+  bounds_.reserve(capacity);
   cold_.reserve(capacity);
   free_indices_.reserve(capacity);
 }
 
 NkMeshHandle MeshSlotMap::allocate(const MeshDrawMeta &hot,
+                                   const MeshBounds &bounds,
                                    const MeshColdMeta &cold) {
   uint32_t idx{0};
   uint32_t gen{1};
@@ -107,12 +109,14 @@ NkMeshHandle MeshSlotMap::allocate(const MeshDrawMeta &hot,
     free_indices_.pop_back();
     gen = cold_[idx].generation;
     hot_[idx] = hot;
+    bounds_[idx] = bounds;
     cold_[idx] = cold;
     cold_[idx].generation = gen;
     cold_[idx].alive = true;
   } else {
     idx = static_cast<uint32_t>(hot_.size());
     hot_.push_back(hot);
+    bounds_.push_back(bounds);
     cold_.push_back(cold);
     cold_[idx].generation = gen;
     cold_[idx].alive = true;
@@ -135,6 +139,22 @@ const MeshDrawMeta *MeshSlotMap::resolve_hot(NkMeshHandle handle) const noexcept
     return nullptr;
   }
   return &hot_[idx];
+}
+
+const MeshBounds *MeshSlotMap::resolve_bounds(NkMeshHandle handle) const noexcept {
+  if (handle == NK_INVALID_MESH_HANDLE) {
+    return nullptr;
+  }
+  const uint32_t idx = extract_index(handle);
+  const uint32_t gen = extract_generation(handle);
+  if (idx >= cold_.size()) {
+    return nullptr;
+  }
+  const MeshColdMeta &c = cold_[idx];
+  if (!c.alive || c.generation != gen) {
+    return nullptr;
+  }
+  return &bounds_[idx];
 }
 
 uint64_t MeshSlotMap::upload_timeline(NkMeshHandle handle) const noexcept {
@@ -639,4 +659,178 @@ void FrameInstanceArena::flush(VmaAllocator allocator,
     return;
   }
   vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+}
+
+bool FrameConstantsArena::initialize(VkDevice device, VmaAllocator allocator) {
+  const VkBufferCreateInfo buf_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = sizeof(NkFrameConstants),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+
+  const VmaAllocationCreateInfo alloc_info{
+      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+               VMA_ALLOCATION_CREATE_MAPPED_BIT,
+      .usage = VMA_MEMORY_USAGE_AUTO};
+
+  VmaAllocationInfo out_info{};
+  if (vmaCreateBuffer(allocator, &buf_info, &alloc_info, &buffer, &allocation,
+                      &out_info) != VK_SUCCESS) {
+    return false;
+  }
+
+  mapped_ptr = static_cast<NkFrameConstants *>(out_info.pMappedData);
+  VkBufferDeviceAddressInfo bda_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+  bda = vkGetBufferDeviceAddress(device, &bda_info);
+
+  // Safe identity defaults so rendering never reads uninitialized memory.
+  NkFrameConstants defaults{};
+  defaults.view_proj[0] = 1.0f;
+  defaults.view_proj[5] = 1.0f;
+  defaults.view_proj[10] = 1.0f;
+  defaults.view_proj[15] = 1.0f;
+  defaults.camera_pos_exposure[3] = 1.0f;
+  write(allocator, defaults);
+  return true;
+}
+
+void FrameConstantsArena::shutdown(VmaAllocator allocator) {
+  if (allocator && buffer) {
+    vmaDestroyBuffer(allocator, buffer, allocation);
+    buffer = VK_NULL_HANDLE;
+    allocation = nullptr;
+    mapped_ptr = nullptr;
+    bda = 0;
+  }
+}
+
+void FrameConstantsArena::write(VmaAllocator allocator,
+                                const NkFrameConstants &constants) const {
+  if (!mapped_ptr) {
+    return;
+  }
+  std::memcpy(mapped_ptr, &constants, sizeof(NkFrameConstants));
+  vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+}
+
+bool MeshMetaTable::initialize(VkDevice device, VmaAllocator allocator,
+                               uint32_t max_meshes) {
+  capacity = max_meshes;
+  const VkDeviceSize byte_size =
+      static_cast<VkDeviceSize>(max_meshes) * sizeof(GpuMeshRecord);
+
+  const VkBufferCreateInfo buf_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = byte_size,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+
+  const VmaAllocationCreateInfo alloc_info{
+      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+               VMA_ALLOCATION_CREATE_MAPPED_BIT,
+      .usage = VMA_MEMORY_USAGE_AUTO};
+
+  VmaAllocationInfo out_info{};
+  if (vmaCreateBuffer(allocator, &buf_info, &alloc_info, &buffer, &allocation,
+                      &out_info) != VK_SUCCESS) {
+    return false;
+  }
+
+  mapped_ptr = static_cast<GpuMeshRecord *>(out_info.pMappedData);
+  VkBufferDeviceAddressInfo bda_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+  bda = vkGetBufferDeviceAddress(device, &bda_info);
+  return true;
+}
+
+void MeshMetaTable::shutdown(VmaAllocator allocator) {
+  if (allocator && buffer) {
+    vmaDestroyBuffer(allocator, buffer, allocation);
+    buffer = VK_NULL_HANDLE;
+    allocation = nullptr;
+    mapped_ptr = nullptr;
+    bda = 0;
+    capacity = 0;
+  }
+}
+
+void MeshMetaTable::write_record(VmaAllocator allocator, uint32_t slot_index,
+                                 const GpuMeshRecord &record) const {
+  if (!mapped_ptr || slot_index >= capacity) {
+    return;
+  }
+  std::memcpy(mapped_ptr + slot_index, &record, sizeof(GpuMeshRecord));
+  vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+}
+
+bool IndirectDrawBuffers::initialize(VkDevice device, VmaAllocator allocator,
+                                     const uint32_t *queue_families,
+                                     uint32_t queue_family_count,
+                                     uint32_t max_cmds) {
+  (void)device;
+  max_commands = max_cmds;
+  const VkSharingMode sharing_mode =
+      (queue_family_count > 1) ? VK_SHARING_MODE_CONCURRENT
+                               : VK_SHARING_MODE_EXCLUSIVE;
+
+  const VkBufferCreateInfo cmd_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = static_cast<VkDeviceSize>(max_cmds) *
+              sizeof(VkDrawIndexedIndirectCommand),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = sharing_mode,
+      .queueFamilyIndexCount =
+          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_family_count : 0u,
+      .pQueueFamilyIndices =
+          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_families : nullptr};
+
+  const VmaAllocationCreateInfo dev_alloc{
+      .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+
+  if (vmaCreateBuffer(allocator, &cmd_info, &dev_alloc, &commands_buffer,
+                      &commands_alloc, nullptr) != VK_SUCCESS) {
+    return false;
+  }
+
+  const VkBufferCreateInfo count_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = sizeof(uint32_t),
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = sharing_mode,
+      .queueFamilyIndexCount =
+          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_family_count : 0u,
+      .pQueueFamilyIndices =
+          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_families : nullptr};
+
+  if (vmaCreateBuffer(allocator, &count_info, &dev_alloc, &count_buffer,
+                      &count_alloc, nullptr) != VK_SUCCESS) {
+    shutdown(allocator);
+    return false;
+  }
+
+  return true;
+}
+
+void IndirectDrawBuffers::shutdown(VmaAllocator allocator) {
+  if (allocator) {
+    if (commands_buffer) {
+      vmaDestroyBuffer(allocator, commands_buffer, commands_alloc);
+      commands_buffer = VK_NULL_HANDLE;
+      commands_alloc = nullptr;
+    }
+    if (count_buffer) {
+      vmaDestroyBuffer(allocator, count_buffer, count_alloc);
+      count_buffer = VK_NULL_HANDLE;
+      count_alloc = nullptr;
+    }
+  }
+  max_commands = 0;
 }

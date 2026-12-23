@@ -14,6 +14,9 @@ static_assert(offsetof(NkGpuInstance, flags) == 60);
 static_assert(sizeof(NkMeshUploadDesc) == 24);
 static_assert(sizeof(NkDrawBatch) == 16);
 static_assert(sizeof(NkFrameWriteArena) == 16);
+static_assert(sizeof(NkWeatherProfile) == 64);
+static_assert(sizeof(NkFrameConstants) == 256);
+static_assert(offsetof(NkFrameConstants, weather) == 192);
 
 extern "C" {
 
@@ -63,12 +66,34 @@ NK_EXPORT bool nkrhuap_begin_frame(Application *app,
   return app->beginFrame(*out_arena);
 }
 
+NK_EXPORT void nkrhuap_set_frame_constants(Application *app,
+                                           const NkFrameConstants *constants) {
+  if (app && constants) {
+    app->setFrameConstants(*constants);
+  }
+}
+
 NK_EXPORT void nkrhuap_submit_frame(Application *app,
                                     const NkDrawBatch *batches,
                                     uint32_t batch_count) {
   if (app) {
     app->submitFrame(batches, batch_count);
   }
+}
+
+NK_EXPORT void nkrhuap_submit_frame_indirect(Application *app,
+                                             uint32_t instance_count) {
+  if (app) {
+    app->submitFrameIndirect(instance_count);
+  }
+}
+
+NK_EXPORT bool nkrhuap_get_gpu_timings(Application *app, float *out_gfx_ms,
+                                       float *out_compute_ms) {
+  if (!app || !out_gfx_ms || !out_compute_ms) {
+    return false;
+  }
+  return app->getGpuTimings(*out_gfx_ms, *out_compute_ms);
 }
 
 NK_EXPORT void nkrhuap_render_frame(Application *app) {
