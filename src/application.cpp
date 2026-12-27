@@ -601,11 +601,13 @@ bool Application::createDevice(VkPhysicalDevice physical_device) {
       .pNext = &supported_features_12};
   vkGetPhysicalDeviceFeatures2(physical_device, &supported_features);
 
-  if (!supported_features_13.dynamicRendering ||
+  if (!supported_features.features.shaderInt64 ||
+      !supported_features_13.dynamicRendering ||
       !supported_features_13.synchronization2 ||
+      !supported_features_13.shaderDemoteToHelperInvocation ||
       !supported_features_12.timelineSemaphore ||
       !supported_features_12.bufferDeviceAddress) {
-    showError("Dispositivo fisico nao cumpre com os requerimentos basicos (DynamicRendering, Sync2, TimelineSemaphore, BDA).");
+    showError("Dispositivo fisico nao cumpre com os requerimentos basicos (shaderInt64, DynamicRendering, Sync2, DemoteToHelperInvocation, TimelineSemaphore, BDA).");
     return false;
   }
 
@@ -625,6 +627,7 @@ bool Application::createDevice(VkPhysicalDevice physical_device) {
   VkPhysicalDeviceVulkan13Features features_13{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .pNext = &features_14,
+      .shaderDemoteToHelperInvocation = VK_TRUE,
       .synchronization2 = VK_TRUE,
       .dynamicRendering = VK_TRUE,
       .maintenance4 = supported_features_13.maintenance4};
@@ -641,7 +644,8 @@ bool Application::createDevice(VkPhysicalDevice physical_device) {
       .bufferDeviceAddress = VK_TRUE};
   VkPhysicalDeviceFeatures2 features{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-      .pNext = &features_12};
+      .pNext = &features_12,
+      .features = {.shaderInt64 = VK_TRUE}};
 
   constexpr std::array<const char *, 1> device_extensions{
       VK_KHR_SWAPCHAIN_EXTENSION_NAME};

@@ -79,13 +79,17 @@ flowchart TD
   - `DeletionRing` de capacidade fixa sem alocação de heap, sincronizado por `timeline_semaphore`.
   - `Mega-Buffer` (Vertex 64 MB / Index 32 MB em VRAM com `VkDeviceAddress`) + `RingStagingTransfer` (16 MB) com upload assíncrono na `transfer_queue`.
   - FFI Zero-Copy ReBAR/WC (`nkrhuap_begin_frame` / `nkrhuap_submit_frame` / `nkrhuap_load_meshes` / `nkrhuap_release_meshes`), `WriteOnlyFrameSlice` e *Batch Drop* no Rust, shaders `vs_6_2` com `vk::RawBufferLoad` e `static_assert`/`const assert!` de ABI (`NkGpuInstance` de 64 bytes).
+- [x] **Fase 3 — GPU-Driven Rendering, Async Compute e ThinLTO (3A–3E):**
+  - **3A:** `DeletionRing` estendido para `PendingImageRetirement`, `PendingBufferRetirement` e `PendingSwapchainRetirement`, eliminando `vkDeviceWaitIdle` do caminho de resize em `beginFrame`.
+  - **3B:** `NkWeatherProfile` (64 B), `NkFrameConstants` (256 B) via `frame_constants_bda`, bitfield `NK_INSTANCE_FLAG_*` preservando `NkGpuInstance == 64 B`, e PSO dedicada (`shader_fade.frag.hlsl` com dither Bayer 4×4) para preservar *Early-Z* no pass opaco.
+  - **3C:** `MeshBounds` SoA (16 B), `MeshMetaTable` (`GpuMeshRecord` 32 B via BDA), `IndirectDrawBuffers`, `cull.comp.hlsl` (`cs_6_2` com compactação por subgrupo) e `vkCmdDrawIndexedIndirectCount` via `nkrhuap_submit_frame_indirect`.
+  - **3D:** `compute_timeline` dedicado para `compute_queue`, handoffs `transfer` → `compute` → `graphics` e `VkQueryPool` de timestamps GPU (`nkrhuap_get_gpu_timings`).
+  - **3E:** feature Cargo `static-lto` + `NKRHUAP_STATIC_LTO=ON` isolada em `build-static-lto/` (`clang-cl /clang:-flto=thin` + `#[link(kind = "static")]`); `rustc 1.99.1` (LLVM `23.1.1`) vs `clang-cl 22.1.3` documentado para cross-language ThinLTO.
 
-### Próximas Fases
-- [ ] **Fase 3 — GPU-Driven Rendering, Async Compute e ThinLTO:**
-  - *Compute culling* (Frustum e Hi-Z em *Reversed-Z* com compactação por subgrupo) emitindo `VkDrawIndexedIndirectCommand` + `vkCmdDrawIndexedIndirectCount`.
-  - Sobreposição de cargas em `compute_queue` via `Timeline Semaphores` dedicados e handoffs seguros (`transfer` → `compute` → `graphics`, QFOT explícito em imagens `EXCLUSIVE`).
-  - Perfil `staticlib` com Cross-Language ThinLTO (`clang-cl` + `rustc -Clinker-plugin-lto` + `lld-link`).
-  - Ponte de extensão visual/dados sem quebra da Fase 2: `WeatherProfile` POD via ReBAR/`RingStagingTransfer` (`frame_constants_bda`), bitfield de flags em `NkGpuInstance` (64 B), *near-plane / camera-distance fade* para câmera em 3ª pessoa com *lock-on* e extensão do `DeletionRing` para recursos transientes em `nkrhuap_resize` (volumes 3D, cascatas de sombra, LUTs e swapchain antiga).
+### Próximos Passos (Evoluções Futuras)
+- [ ] **Hi-Z Two-Phase Occlusion Culling** (pirâmide de profundidade *Reversed-Z* + re-test de oclusão).
+- [ ] **Pass dedicado de fade/material** despachando instâncias `CAMERA_FADE_ENABLED` / `LOCKON_OCCLUDER` na `pipeline_fade` e workloads de ML na `compute_queue`.
+- [ ] **Alinhamento de versão LLVM** para link final cross-language ThinLTO (`cargo build --release --features static-lto`).
 
 ## Build e Run
 **Pré-requisitos:**

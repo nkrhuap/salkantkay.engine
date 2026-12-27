@@ -8,7 +8,7 @@ use sdl3_sys::properties::SDL_GetPointerProperty;
 use sdl3_sys::video::{
     SDL_CreateWindow, SDL_DestroyWindow, SDL_GetWindowProperties, SDL_GetWindowSizeInPixels,
     SDL_PROP_WINDOW_WIN32_HWND_POINTER, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, SDL_WINDOW_RESIZABLE,
-    SDL_WINDOW_VULKAN, SDL_Window,
+    SDL_Window,
 };
 use std::ffi::{CStr, c_int, c_void};
 use std::mem::MaybeUninit;
@@ -34,7 +34,7 @@ impl SdlWindow {
                 title.as_ptr(),
                 width as c_int,
                 height as c_int,
-                SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE,
+                SDL_WINDOW_RESIZABLE,
             );
             if handle.is_null() {
                 let err = last_sdl_error();

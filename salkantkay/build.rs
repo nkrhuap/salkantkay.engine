@@ -37,14 +37,18 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let current_dir = env::current_dir().unwrap();
     let root_dir = current_dir.parent().unwrap();
-    let build_dir = root_dir.join("build");
+    let static_lto = env::var_os("CARGO_FEATURE_STATIC_LTO").is_some();
+    let build_dir = if static_lto {
+        root_dir.join("build-static-lto")
+    } else {
+        root_dir.join("build")
+    };
 
     let vcpkg_root = env::var("VCPKG_ROOT").expect(
         "A variável de ambiente VCPKG_ROOT não foi definida. Defina-a antes de compilar.",
     );
     let vcpkg_toolchain = format!("{}/scripts/buildsystems/vcpkg.cmake", vcpkg_root);
 
-    let static_lto = env::var_os("CARGO_FEATURE_STATIC_LTO").is_some();
     let static_lto_arg = if static_lto {
         "-DNKRHUAP_STATIC_LTO=ON"
     } else {

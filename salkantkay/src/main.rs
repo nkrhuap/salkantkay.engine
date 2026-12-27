@@ -254,7 +254,6 @@ fn main() {
                     wind_dir_speed_wetness: [1.0, 0.0, 2.0, 0.0],
                 },
             };
-            engine.set_frame_constants(&frame_constants);
 
             let m0 = affine_transform_2d(t * 0.8, 0.65, -0.35, 0.0);
             arena.push(NkGpuInstance {
@@ -277,6 +276,8 @@ fn main() {
             });
 
             let instance_count = arena.written_count();
+            drop(arena);
+            engine.set_frame_constants(&frame_constants);
             engine.submit_frame_indirect(instance_count);
         }
     }
