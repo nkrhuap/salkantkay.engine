@@ -1522,33 +1522,20 @@ bool Application::beginFrame(NkFrameWriteArena &out_arena) {
                                  .allocation = old_depth_alloc});
     }
 
-    if (old_swapchain &&
-        old_views.size() <= PendingSwapchainRetirement::max_images &&
-        old_sems.size() == old_views.size()) {
-      PendingSwapchainRetirement sc_ret{};
-      sc_ret.swapchain = old_swapchain;
-      sc_ret.count = static_cast<uint32_t>(old_views.size());
-      for (uint32_t i{0}; i < sc_ret.count; ++i) {
-        sc_ret.views[i] = old_views[i];
-        sc_ret.semaphores[i] = old_sems[i];
-      }
-      if (swapchain_deletion_ring_.full()) {
-        uint64_t completed{0};
-        vkGetSemaphoreCounterValue(device, timeline_semaphore, &completed);
-        flushDeletions(completed);
-        if (swapchain_deletion_ring_.full()) {
-          vkDeviceWaitIdle(device);
-          flushDeletions(UINT64_MAX);
+    // vkQueuePresentKHR does not signal timeline_semaphore, so without
+    // VK_EXT_swapchain_maintenance1 present fences we must drain gfx_queue
+    // before destroying old swapchain handles and render-complete semaphores.
+    if (old_swapchain) {
+      vkQueueWaitIdle(gfx_queue);
+      for (VkImageView v : old_views) {
+        if (v) {
+          vkDestroyImageView(device, v, nullptr);
         }
       }
-      swapchain_deletion_ring_.push(last_submitted_timeline, sc_ret);
-    } else if (old_swapchain) {
-      vkDeviceWaitIdle(device);
-      for (VkImageView v : old_views) {
-        vkDestroyImageView(device, v, nullptr);
-      }
       for (VkSemaphore s : old_sems) {
-        vkDestroySemaphore(device, s, nullptr);
+        if (s) {
+          vkDestroySemaphore(device, s, nullptr);
+        }
       }
       vkDestroySwapchainKHR(device, old_swapchain, nullptr);
     }
