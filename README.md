@@ -85,6 +85,11 @@ flowchart TD
   - **3C:** `MeshBounds` SoA (16 B), `MeshMetaTable` (`GpuMeshRecord` 32 B via BDA), `IndirectDrawBuffers`, `cull.comp.hlsl` (`cs_6_2` com compactação por subgrupo) e `vkCmdDrawIndexedIndirectCount` via `nkrhuap_submit_frame_indirect`.
   - **3D:** `compute_timeline` dedicado para `compute_queue`, handoffs `transfer` → `compute` → `graphics` e `VkQueryPool` de timestamps GPU (`nkrhuap_get_gpu_timings`).
   - **3E:** feature Cargo `static-lto` + `NKRHUAP_STATIC_LTO=ON` isolada em `build-static-lto/` (`clang-cl /clang:-flto=thin` + `#[link(kind = "static")]`); `rustc 1.99.1` (LLVM `23.1.1`) vs `clang-cl 22.1.3` documentado para cross-language ThinLTO.
+- [x] **Estabilização de Runtime (WSI, Borrow Rust e Validation Layers):**
+  - Correção de erro de *borrow* em `salkantkay/src/main.rs` (`drop(arena)` antes de `set_frame_constants` e `submit_frame_indirect`).
+  - Remoção de `SDL_WINDOW_VULKAN` em `salkantkay/src/window.rs` (a `VkSurfaceKHR` é criada via WSI nativo Win32 no C++, sem exigir a feature `vulkan` na SDL3).
+  - Habilitação de `VkPhysicalDeviceFeatures::shaderInt64` (BDA `uint64_t` em `shader.vert.hlsl` e `cull.comp.hlsl`) e `VkPhysicalDeviceVulkan13Features::shaderDemoteToHelperInvocation` (`discard` em `shader_fade.frag.hlsl`), eliminando os erros `VUID-VkShaderModuleCreateInfo-pCode-08740`.
+  - Rebuild limpo contra Vulkan SDK `1.4.370.0` (4 shaders `.spv` e 11 exports C ABI em `nkrhuap.dll`).
 
 ### Próximos Passos (Evoluções Futuras)
 - [ ] **Hi-Z Two-Phase Occlusion Culling** (pirâmide de profundidade *Reversed-Z* + re-test de oclusão).
