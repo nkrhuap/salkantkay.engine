@@ -1,8 +1,12 @@
+#include "common.hlsli"
+
 struct VSOutput {
     float4 Position : SV_Position;
+    float3 Normal   : NORMAL0;
     float3 Color    : COLOR0;
-    float3 WorldPos : TEXCOORD0;
-    float FadeFactor : TEXCOORD1;
+    float2 UV       : TEXCOORD0;
+    float3 WorldPos : TEXCOORD1;
+    float FadeFactor : TEXCOORD2;
 };
 
 // Pure opaque pass: zero `discard` preserves hardware Early-Z / Hi-Z culling.

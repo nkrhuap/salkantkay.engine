@@ -1,23 +1,6 @@
 #include "application.hpp"
 #include "nkrhuap_api.hpp"
 
-#include <cstddef>
-
-// Compile-time ABI layout verification against Rust #[repr(C)] bindings.
-static_assert(sizeof(NkVertex) == 24);
-static_assert(alignof(NkVertex) == 4);
-static_assert(sizeof(NkGpuInstance) == 64);
-static_assert(alignof(NkGpuInstance) == 8);
-static_assert(offsetof(NkGpuInstance, mesh_handle) == 48);
-static_assert(offsetof(NkGpuInstance, material_id) == 56);
-static_assert(offsetof(NkGpuInstance, flags) == 60);
-static_assert(sizeof(NkMeshUploadDesc) == 24);
-static_assert(sizeof(NkDrawBatch) == 16);
-static_assert(sizeof(NkFrameWriteArena) == 16);
-static_assert(sizeof(NkWeatherProfile) == 64);
-static_assert(sizeof(NkFrameConstants) == 256);
-static_assert(offsetof(NkFrameConstants, weather) == 192);
-
 extern "C" {
 
 NK_EXPORT Application *nkrhuap_create_app(const EngineInitDesc *desc) {
@@ -50,6 +33,16 @@ NK_EXPORT uint32_t nkrhuap_load_meshes(Application *app,
   return app->loadMeshes(descs, count, out_handles);
 }
 
+NK_EXPORT uint32_t nkrhuap_load_meshes_soa(Application *app,
+                                           const NkMeshSoaUploadDesc *descs,
+                                           uint32_t count,
+                                           NkMeshHandle *out_handles) {
+  if (!app || !descs || !out_handles || count == 0) {
+    return 0;
+  }
+  return app->loadMeshesSoa(descs, count, out_handles);
+}
+
 NK_EXPORT void nkrhuap_release_meshes(Application *app,
                                       const NkMeshHandle *handles,
                                       uint32_t count) {
@@ -70,6 +63,13 @@ NK_EXPORT void nkrhuap_set_frame_constants(Application *app,
                                            const NkFrameConstants *constants) {
   if (app && constants) {
     app->setFrameConstants(*constants);
+  }
+}
+
+NK_EXPORT void nkrhuap_set_frame_aux(Application *app,
+                                     const NkFrameAuxConstants *aux) {
+  if (app && aux) {
+    app->setFrameAux(*aux);
   }
 }
 

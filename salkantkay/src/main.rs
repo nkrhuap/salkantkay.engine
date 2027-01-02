@@ -1,12 +1,13 @@
 mod ffi;
+mod ffi_abi;
 mod window;
 
 use ffi::{
-    Application, EngineInitDesc, NK_INVALID_MESH_HANDLE, NkFrameConstants, NkFrameWriteArena,
-    NkGpuInstance, NkMeshHandle, NkMeshUploadDesc, NkVertex, NkWeatherProfile,
-    nkrhuap_begin_frame, nkrhuap_create_app, nkrhuap_destroy_app, nkrhuap_load_meshes,
-    nkrhuap_release_meshes, nkrhuap_resize, nkrhuap_set_frame_constants,
-    nkrhuap_submit_frame_indirect,
+    Application, EngineInitDesc, NK_INVALID_MESH_HANDLE, NkCameraMotion, NkFrameAuxConstants,
+    NkFrameConstants, NkFrameWriteArena, NkGpuInstance, NkMeshHandle, NkMeshUploadDesc, NkVertex,
+    NkWeatherProfile, nkrhuap_begin_frame, nkrhuap_create_app, nkrhuap_destroy_app,
+    nkrhuap_load_meshes, nkrhuap_release_meshes, nkrhuap_resize, nkrhuap_set_frame_aux,
+    nkrhuap_set_frame_constants, nkrhuap_submit_frame_indirect,
 };
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -144,6 +145,10 @@ impl Engine {
         unsafe { nkrhuap_set_frame_constants(self.app.as_ptr(), constants) };
     }
 
+    fn set_frame_aux(&self, aux: &NkFrameAuxConstants) {
+        unsafe { nkrhuap_set_frame_aux(self.app.as_ptr(), aux) };
+    }
+
     fn submit_frame_indirect(&mut self, instance_count: u32) {
         unsafe { nkrhuap_submit_frame_indirect(self.app.as_ptr(), instance_count) };
     }
@@ -167,7 +172,7 @@ fn affine_transform_2d(angle_rad: f32, scale: f32, tx: f32, ty: f32) -> [[f32; 4
 }
 
 fn main() {
-    let window = match SdlWindow::new(c"Salkantkay", 1280, 720) {
+    let mut window = match SdlWindow::new(c"Salkantkay", 1280, 720) {
         Ok(win) => win,
         Err(err) => {
             eprintln!("{err}");
@@ -225,9 +230,14 @@ fn main() {
     };
 
     let start_time = Instant::now();
+    let mut last_frame = start_time;
 
     loop {
-        let events = window.poll_events();
+        let now = Instant::now();
+        let dt = now.duration_since(last_frame).as_secs_f32();
+        last_frame = now;
+
+        let events = window.poll_events(dt);
         if events.should_quit {
             break;
         }
@@ -237,21 +247,31 @@ fn main() {
 
         if let Some(mut arena) = engine.begin_frame() {
             let t = start_time.elapsed().as_secs_f32();
+            let identity = [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0, //
+                0.0, 0.0, 0.0, 1.0, //
+            ];
             let frame_constants = NkFrameConstants {
-                view_proj: [
-                    1.0, 0.0, 0.0, 0.0, //
-                    0.0, 1.0, 0.0, 0.0, //
-                    0.0, 0.0, 1.0, 0.0, //
-                    0.0, 0.0, 0.0, 1.0, //
-                ],
+                view_proj: identity,
+                prev_view_proj: identity,
                 frustum_planes: [[0.0; 4]; 6],
                 camera_pos_exposure: [0.0, 0.0, -2.0, 1.0],
                 fade_params: [0.4, 1.2, t, 0.0],
+            };
+            let frame_aux = NkFrameAuxConstants {
                 weather: NkWeatherProfile {
                     sun_dir_intensity: [0.3, -0.8, 0.5, 1.0],
                     sun_color_fog_density: [1.0, 0.96, 0.9, 0.01],
                     fog_color_cloud_cover: [0.6, 0.7, 0.85, 0.2],
                     wind_dir_speed_wetness: [1.0, 0.0, 2.0, 0.0],
+                },
+                motion: NkCameraMotion {
+                    angular_vel_linear_speed: [0.0; 4],
+                    prev_camera_delta_flags: [0.0; 4],
+                    jitter_and_z: [0.0; 4],
+                    reserved: [0.0; 4],
                 },
             };
 
@@ -278,6 +298,7 @@ fn main() {
             let instance_count = arena.written_count();
             drop(arena);
             engine.set_frame_constants(&frame_constants);
+            engine.set_frame_aux(&frame_aux);
             engine.submit_frame_indirect(instance_count);
         }
     }

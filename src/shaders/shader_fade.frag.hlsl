@@ -1,8 +1,12 @@
+#include "common.hlsli"
+
 struct VSOutput {
     float4 Position : SV_Position;
+    float3 Normal   : NORMAL0;
     float3 Color    : COLOR0;
-    float3 WorldPos : TEXCOORD0;
-    float FadeFactor : TEXCOORD1;
+    float2 UV       : TEXCOORD0;
+    float3 WorldPos : TEXCOORD1;
+    float FadeFactor : TEXCOORD2;
 };
 
 // 4x4 Bayer ordered dither matrix normalized to [0, 1).
@@ -13,7 +17,7 @@ static const float bayer4x4[16] = {
     15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
 };
 
-// Separate PSO variant for near-plane / camera-distance fade (3rd-person lock-on).
+// Separate PSO variant for near-plane / camera-distance fade.
 // Isolates `discard` so the main opaque pipeline keeps full Early-Z throughput.
 float4 main(VSOutput input) : SV_Target0 {
     uint2 px = uint2(input.Position.xy) & 3u;

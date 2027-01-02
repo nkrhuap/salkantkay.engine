@@ -91,10 +91,35 @@ flowchart TD
   - Habilitação de `VkPhysicalDeviceFeatures::shaderInt64` (BDA `uint64_t` em `shader.vert.hlsl` e `cull.comp.hlsl`) e `VkPhysicalDeviceVulkan13Features::shaderDemoteToHelperInvocation` (`discard` em `shader_fade.frag.hlsl`), eliminando os erros `VUID-VkShaderModuleCreateInfo-pCode-08740`.
   - Rebuild limpo contra Vulkan SDK `1.4.370.0` (4 shaders `.spv` e 11 exports C ABI em `nkrhuap.dll`).
 
-### Próximos Passos (Evoluções Futuras)
-- [ ] **Hi-Z Two-Phase Occlusion Culling** (pirâmide de profundidade *Reversed-Z* + re-test de oclusão).
-- [ ] **Pass dedicado de fade/material** despachando instâncias `CAMERA_FADE_ENABLED` / `LOCKON_OCCLUDER` na `pipeline_fade` e workloads de ML na `compute_queue`.
-- [ ] **Alinhamento de versão LLVM** para link final cross-language ThinLTO (`cargo build --release --features static-lto`).
+- [x] **Fase 3.5 — Fundação Técnica e Observabilidade:**
+  - Codegen leve de ABI em Rust no build ([`salkantkay/abi_codegen.rs`](salkantkay/abi_codegen.rs)) gerando `include/nkrhuap_abi.hpp`, `salkantkay/src/ffi_abi.rs` e `src/shaders/common_abi.hlsli` com `static_assert`/`const assert!` (tamanho, alinhamento e offset); `NkGpuInstance` travado em **64 B** (flags `FOLIAGE_CUTOUT`, `WIND_ANIMATED`, `CAMERA_FADE_ENABLED`, `LOCKON_OCCLUDER`), `NkFrameConstants` = **256 B** (`view_proj`, `prev_view_proj`, frustum, exposição, `d_min`/`d_max`) e `NkFrameAuxConstants` = **128 B** contíguos (`NkWeatherProfile` + `NkCameraMotion`).
+  - `src/shaders/common.hlsli` (`-I src/shaders` + dependências de headers no `CMakeLists.txt`), `composite.vert.hlsl` e `composite.frag.hlsl` (fullscreen triangle sem vertex buffer + tone map ACES aproximado).
+  - `glam` (`0.30.10`), `CameraMode` (`ThirdPerson`, `LockOn`, `InteractFocus`, `FreeFly`) e `InputState` expandido em `salkantkay/src/window.rs` (teclado, mouse relativo/wheel, `dt` limitado e suporte a `SDL_Gamepad` com hotplug, deadzone radial, curva de resposta quadrática e gatilho de *lock-on*).
+  - Streams de vértice **SoA** no `MegaBuffer` (`pos_buffer` 12 B/vértice + `attr_buffer` 32 B/vértice, alocador único por contagem de vértices alinhado a 4 vértices para `vertexOffset` idêntico) e `nkrhuap_load_meshes_soa` (mantendo `nkrhuap_load_meshes` compatível).
+  - `GpuImage` (tracking de layout/queue-family e views por mip), `SamplerCache` (incluindo `VK_SAMPLER_REDUCTION_MODE_MIN` para Hi-Z) e `BindlessTextureHeap` persistente (`UPDATE_AFTER_BIND` / `PARTIALLY_BOUND`) em `src/gpu_resources.{hpp,cpp}`.
+  - Target offscreen **HDR** (`VK_FORMAT_R16G16B16A16_SFLOAT`) reciclado via `image_deletion_ring_` no resize + pass `Composite.ToneMap` (`loadOp = DONT_CARE`, `composite_descriptor_set` por frame-in-flight com `hdr_view_generation_` eliminando `VUID-vkUpdateDescriptorSets-None-03047`) para a swapchain `B8G8R8A8_SRGB`.
+  - Features extras habilitadas condicionalmente (`samplerFilterMinmax`, `shaderFloat16`, `storageBuffer16BitAccess`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingSampledImageUpdateAfterBind`), `VK_EXT_debug_utils` (nomes de objetos/labels), `VkPipelineCache` persistido em disco (`pipeline_cache.bin`, validado por `VkPipelineCacheHeaderVersionOne` e escrita atômica) e `VK_EXT_device_fault` opcional em `VK_ERROR_DEVICE_LOST`.
+  - Build limpo (`0` erros, `0` warnings), **6** shaders `.spv` e **13** exports C ABI em `nkrhuap.dll` (zero imports de `SDL3.dll`/`vulkan-1.dll`).
+
+### Próximos Passos (Roadmap Modular: `4A → 4B → 4C → 5 → 6A → 6B → 6C → 6.5 → 7 → 8`)
+
+> Detalhamento completo em [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md).
+
+- [ ] **Fase 4A — Câmera, *Camera-Relative*, *Reversed-Z* e *Fixed Timestep*:** `camera.rs` (3ª pessoa com *spring-arm*/*lock-on* e *free-fly* debug), coordenadas `f64 → f32` relativas à câmera, *Reversed-Z*, *fixed timestep* (30/60 Hz) e ImGui restrito a `#ifdef NK_DEBUG_UI` (+ *hot-reload* opcional).
+- [ ] **Fase 4B — *Cooker* Offline `.glb → .nkm` e Colisão CPU:** CLI offline gerando streams SoA, `MeshBounds`, reordenação de cache (`meshoptimizer`) e colisão simplificada; *raycast/sphere-cast* CPU do *spring-arm* (zero *GPU readback*).
+- [ ] **Fase 4C — *Cooker* de Texturas `.nkt` e Ativação *Bindless*:** compressão offline **BC1/BC3/BC5/BC7** + **ORM** (`AO/Roughness/Metallic`) com mips e ativação do descriptor set *bindless* via `material_id` em `NkGpuInstance` (64 B).
+- [ ] **Fase 5 — Hi-Z *Two-Phase*, *Fade*/Vegetação e *Profiling* por Pass:** pirâmide Hi-Z `min` (*Reversed-Z*), 3 listas indiretas (`opaque`, `fade`, `occluded`), `pipeline_fade` com IGN/Blue-Noise, separação de vegetação/*cutout* + flag de vento (mantendo `shader.frag.hlsl` sem `discard`), `VkQueryPool` por pass e avaliação de `VK_EXT_swapchain_maintenance1`.
+- [ ] **Fase 6A — Sombras (CSM), `Sky LUT` e `Composite/AgX`:** cascatas direcionais consumindo apenas stream SoA 12 B, `Transmittance`/`Sky-View LUT` e composição HDR com *tone mapping* AgX/ACES.
+- [ ] **Fase 6B — *Froxel Volumetric Fog* 3D:** grade 3D na `compute_queue` (`inject → scatter → integrate`) com Henyey-Greenstein, CSM e reprojeção temporal.
+- [ ] **Fase 6C — Nuvens *Raymarched*, Partículas GPU-Driven e *Decals*:** nuvens em *half/quarter-res*, partículas ping-pong (chuva/esporos/poeira) em *async compute* + `vkCmdDrawIndirect` e *decals* *screen-space* opcionais.
+- [ ] **Fase 6.5 — UI Minimalista Própria em Vulkan:** `SDF` + `MSDF` + *backdrop blur* 1/4 res em draw instanciado único após `Composite/Tone Map` (sem *pause screen*).
+- [ ] **Fase 7 — MLP Adaptativo e Métricas Completas:** `ml_adaptive.comp.hlsl` calibrado sobre conteúdo real (texturas BC5/BC7, CSM, volumétricos e UI ativos) com `VkQueryPool` completo.
+- [ ] **Fase 8 — Trilhas Paralelas (A–E):**
+  - **A:** personagem, *skinning* esquelético e ECS amplo.
+  - **B:** mundo aberto, resiliência (`MegaBuffer`/limites/`VK_ERROR_DEVICE_LOST`) e escalabilidade provisória para hardware fraco.
+  - **C:** áudio, Config/Save/Options e *frame pacing* (VRR/60/120/144 Hz).
+  - **D:** rede MMORPG sobre *fixed timestep* e IDs lógicos estáveis.
+  - **E:** `SPIRV-Reflect`, alinhamento LLVM/`static-lto`, `VCPKG_INSTALLED_DIR`, CRT, `.pdb` e *clean-machine testing*.
 
 ## Build e Run
 **Pré-requisitos:**

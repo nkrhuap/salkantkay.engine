@@ -53,14 +53,14 @@ public:
 
 struct PendingMeshRetirement {
   uint32_t slot_index{0};
-  uint32_t vertex_byte_offset{0};
-  uint32_t vertex_byte_size{0};
+  uint32_t first_vertex{0};
+  uint32_t vertex_count{0};
   uint32_t index_byte_offset{0};
   uint32_t index_byte_size{0};
 };
 
-// Phase 3A: transient resource retirement payloads for non-stalling resize
-// (depth images, Hi-Z pyramids, 3D volumes, shadow cascades, LUTs, swapchains).
+// Transient resource retirement payloads for non-stalling resize
+// (depth images, HDR targets, Hi-Z pyramids, 3D volumes, shadow cascades, LUTs, swapchains).
 struct PendingImageRetirement {
   VkImage image{VK_NULL_HANDLE};
   VkImageView view{VK_NULL_HANDLE};
@@ -80,7 +80,7 @@ struct PendingSwapchainRetirement {
   uint32_t count{0};
 };
 
-// Coalescing free-list sub-allocator over a contiguous Mega-Buffer byte range.
+// Coalescing free-list sub-allocator over a contiguous index or byte range.
 class FreeListAllocator {
 public:
   struct Block {
@@ -101,7 +101,7 @@ public:
 
 // Hot draw metadata (32 bytes: 2 entries per 64-byte L1 cache line).
 struct alignas(32) MeshDrawMeta {
-  uint64_t vertex_address{0};
+  uint64_t pos_address{0};
   uint64_t index_address{0};
   uint32_t vertex_offset{0};
   uint32_t first_index{0};
@@ -113,8 +113,8 @@ static_assert(sizeof(MeshDrawMeta) == 32);
 // Cold lifetime metadata (isolated from hot draw loop).
 struct MeshColdMeta {
   uint32_t generation{1};
-  uint32_t vertex_byte_offset{0};
-  uint32_t vertex_byte_size{0};
+  uint32_t first_vertex{0};
+  uint32_t vertex_count{0};
   uint32_t index_byte_offset{0};
   uint32_t index_byte_size{0};
   uint64_t upload_timeline_value{0};
@@ -127,17 +127,6 @@ struct alignas(16) MeshBounds {
   float radius{0.0f};
 };
 static_assert(sizeof(MeshBounds) == 16);
-
-// GPU-resident mesh descriptor for compute culling (32 bytes: 2 per cache line).
-struct alignas(32) GpuMeshRecord {
-  float bound_center[3]{0.0f, 0.0f, 0.0f};
-  float bound_radius{0.0f};
-  uint32_t vertex_offset{0};
-  uint32_t first_index{0};
-  uint32_t index_count{0};
-  uint32_t _pad{0};
-};
-static_assert(sizeof(GpuMeshRecord) == 32);
 
 // Generational SoA SlotMap: packed u64 handle (upper 32-bit gen | lower 32-bit index).
 class MeshSlotMap {
@@ -170,34 +159,44 @@ public:
   void recycle_slot(uint32_t index);
 };
 
-// Unified GPU-resident vertex and index Mega-Buffer with BDA.
+// Unified GPU-resident SoA vertex (pos 12 B + attr 32 B) and index Mega-Buffer with BDA.
+// Both vertex streams share a single vertex-element FreeListAllocator so every mesh has
+// a single identical vertexOffset for vkCmdDrawIndexed / vkCmdDrawIndexedIndirectCount.
 class MegaBuffer {
   VmaAllocator allocator_{nullptr};
-  VkBuffer vertex_buffer_{VK_NULL_HANDLE};
-  VmaAllocation vertex_alloc_{nullptr};
-  VkDeviceAddress vertex_bda_{0};
+
+  VkBuffer pos_buffer_{VK_NULL_HANDLE};
+  VmaAllocation pos_alloc_{nullptr};
+  VkDeviceAddress pos_bda_{0};
+
+  VkBuffer attr_buffer_{VK_NULL_HANDLE};
+  VmaAllocation attr_alloc_{nullptr};
+  VkDeviceAddress attr_bda_{0};
 
   VkBuffer index_buffer_{VK_NULL_HANDLE};
   VmaAllocation index_alloc_{nullptr};
   VkDeviceAddress index_bda_{0};
 
-  FreeListAllocator vertex_suballoc_;
-  FreeListAllocator index_suballoc_;
+  FreeListAllocator vertex_suballoc_; // measured in vertex count (elements)
+  FreeListAllocator index_suballoc_;  // measured in bytes
 
 public:
   bool initialize(VkDevice device, VmaAllocator allocator,
                   const uint32_t *queue_families, uint32_t queue_family_count,
-                  uint32_t vertex_bytes, uint32_t index_bytes);
+                  uint32_t max_vertices, uint32_t index_bytes);
   void shutdown();
 
-  [[nodiscard]] bool allocate_mesh(uint32_t vertex_bytes, uint32_t index_bytes,
-                                   uint32_t &out_v_offset, uint32_t &out_i_offset);
-  void free_mesh(uint32_t v_offset, uint32_t v_bytes,
-                 uint32_t i_offset, uint32_t i_bytes);
+  [[nodiscard]] bool allocate_mesh(uint32_t vertex_count, uint32_t index_bytes,
+                                   uint32_t &out_first_vertex,
+                                   uint32_t &out_index_byte_offset);
+  void free_mesh(uint32_t first_vertex, uint32_t vertex_count,
+                 uint32_t index_byte_offset, uint32_t index_bytes);
 
-  [[nodiscard]] VkBuffer vertex_buffer() const noexcept { return vertex_buffer_; }
+  [[nodiscard]] VkBuffer pos_buffer() const noexcept { return pos_buffer_; }
+  [[nodiscard]] VkBuffer attr_buffer() const noexcept { return attr_buffer_; }
   [[nodiscard]] VkBuffer index_buffer() const noexcept { return index_buffer_; }
-  [[nodiscard]] VkDeviceAddress vertex_bda() const noexcept { return vertex_bda_; }
+  [[nodiscard]] VkDeviceAddress pos_bda() const noexcept { return pos_bda_; }
+  [[nodiscard]] VkDeviceAddress attr_bda() const noexcept { return attr_bda_; }
   [[nodiscard]] VkDeviceAddress index_bda() const noexcept { return index_bda_; }
 };
 
@@ -246,12 +245,13 @@ public:
                   uint32_t staging_bytes);
   void shutdown();
 
-  // Copies vertex + index batches into mapped WC staging and submits on transfer_queue.
-  [[nodiscard]] bool upload_batch(const NkMeshUploadDesc *descs, uint32_t count,
-                                  const uint32_t *v_dst_offsets,
-                                  const uint32_t *i_dst_offsets,
-                                  MegaBuffer &mega_buffer,
-                                  uint64_t &out_timeline_value);
+  // Copies SoA pos + attr + index batches into mapped WC staging and submits on transfer_queue.
+  [[nodiscard]] bool upload_batch_soa(const NkMeshSoaUploadDesc *descs,
+                                      uint32_t count,
+                                      const uint32_t *first_vertices,
+                                      const uint32_t *i_dst_offsets,
+                                      MegaBuffer &mega_buffer,
+                                      uint64_t &out_timeline_value);
 
   [[nodiscard]] VkSemaphore timeline_semaphore() const noexcept { return transfer_timeline_; }
 };
@@ -269,16 +269,18 @@ struct FrameInstanceArena {
   void flush(VmaAllocator allocator, uint32_t instance_count) const;
 };
 
-// Persistent mapped per-frame constants (camera, frustum, fade, WeatherProfile).
+// Persistent mapped per-frame constants: NkFrameConstants (256 B at +0) followed
+// contiguously by NkFrameAuxConstants (128 B at +256) = 384 B (6 L1 cache lines).
 struct FrameConstantsArena {
   VkBuffer buffer{VK_NULL_HANDLE};
   VmaAllocation allocation{nullptr};
-  NkFrameConstants *mapped_ptr{nullptr};
+  uint8_t *mapped_ptr{nullptr};
   VkDeviceAddress bda{0};
 
   bool initialize(VkDevice device, VmaAllocator allocator);
   void shutdown(VmaAllocator allocator);
   void write(VmaAllocator allocator, const NkFrameConstants &constants) const;
+  void write_aux(VmaAllocator allocator, const NkFrameAuxConstants &aux) const;
 };
 
 // GPU-resident table of GpuMeshRecord entries indexed by MeshSlotMap slot index.

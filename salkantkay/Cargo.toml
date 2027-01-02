@@ -11,3 +11,4 @@ vcpkg = "0.2"
 
 [dependencies]
 sdl3-sys = {version = "0.7"}
+glam = "0.30"

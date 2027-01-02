@@ -1,3 +1,5 @@
+mod abi_codegen;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,8 +37,12 @@ fn copy_shaders(src_dir: &Path, dst_dir: &Path) {
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let current_dir = env::current_dir().unwrap();
-    let root_dir = current_dir.parent().unwrap();
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root_dir = manifest_dir.parent().unwrap();
+
+    // Generate single-source-of-truth ABI files for C++23, Rust, and HLSL.
+    abi_codegen::generate_all(root_dir, &manifest_dir);
+
     let static_lto = env::var_os("CARGO_FEATURE_STATIC_LTO").is_some();
     let build_dir = if static_lto {
         root_dir.join("build-static-lto")
@@ -148,6 +154,7 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     }
 
+    println!("cargo:rerun-if-changed=abi_codegen.rs");
     println!("cargo:rerun-if-changed=../src/");
     println!("cargo:rerun-if-changed=../include/");
     println!("cargo:rerun-if-changed=../CMakeLists.txt");

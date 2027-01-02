@@ -22,6 +22,13 @@ set(SHADERS
   src/shaders/shader.frag.hlsl
   src/shaders/shader_fade.frag.hlsl
   src/shaders/cull.comp.hlsl
+  src/shaders/composite.vert.hlsl
+  src/shaders/composite.frag.hlsl
+)
+
+set(SHADER_HEADERS
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/common.hlsli
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/common_abi.hlsli
 )
 
 set(SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/src/shaders")
@@ -46,8 +53,8 @@ foreach(SHADER IN LISTS SHADERS)
 
   add_custom_command(
     OUTPUT ${SPV_FILE}
-    COMMAND ${DXC_EXECUTABLE} -spirv -fspv-target-env=vulkan1.3 -T ${PROFILE} -E main ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} -Fo ${SPV_FILE}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER}
+    COMMAND ${DXC_EXECUTABLE} -spirv -fspv-target-env=vulkan1.3 -I ${CMAKE_CURRENT_SOURCE_DIR}/src/shaders -T ${PROFILE} -E main ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} -Fo ${SPV_FILE}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${SHADER} ${SHADER_HEADERS}
     COMMENT "Compilando ${FILE_NAME}"
   )
 
@@ -62,6 +69,8 @@ set(NKRHUAP_SOURCES
   "src/application.cpp"
   "src/gpu_memory.hpp"
   "src/gpu_memory.cpp"
+  "src/gpu_resources.hpp"
+  "src/gpu_resources.cpp"
   "src/utils.hpp"
   "src/utils.cpp"
   "src/api_bridge.cpp"

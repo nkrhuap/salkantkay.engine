@@ -193,8 +193,8 @@ bool MeshSlotMap::retire(NkMeshHandle handle,
 
   out_retirement = PendingMeshRetirement{
       .slot_index = idx,
-      .vertex_byte_offset = c.vertex_byte_offset,
-      .vertex_byte_size = c.vertex_byte_size,
+      .first_vertex = c.first_vertex,
+      .vertex_count = c.vertex_count,
       .index_byte_offset = c.index_byte_offset,
       .index_byte_size = c.index_byte_size,
   };
@@ -207,32 +207,49 @@ void MeshSlotMap::recycle_slot(uint32_t index) {
 
 bool MegaBuffer::initialize(VkDevice device, VmaAllocator allocator,
                             const uint32_t *queue_families,
-                            uint32_t queue_family_count, uint32_t vertex_bytes,
+                            uint32_t queue_family_count, uint32_t max_vertices,
                             uint32_t index_bytes) {
   allocator_ = allocator;
 
   const VkSharingMode sharing_mode =
       (queue_family_count > 1) ? VK_SHARING_MODE_CONCURRENT
                                : VK_SHARING_MODE_EXCLUSIVE;
+  const uint32_t qf_count =
+      (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_family_count : 0u;
+  const uint32_t *qf_ptr =
+      (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_families : nullptr;
 
-  const VkBufferCreateInfo vb_info{
+  const VmaAllocationCreateInfo vma_dev_info{
+      .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+
+  const VkBufferCreateInfo pos_info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = vertex_bytes,
+      .size = static_cast<VkDeviceSize>(max_vertices) * sizeof(NkVertexPos),
       .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
       .sharingMode = sharing_mode,
-      .queueFamilyIndexCount =
-          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_family_count : 0u,
-      .pQueueFamilyIndices =
-          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_families : nullptr};
+      .queueFamilyIndexCount = qf_count,
+      .pQueueFamilyIndices = qf_ptr};
+  if (vmaCreateBuffer(allocator_, &pos_info, &vma_dev_info, &pos_buffer_,
+                      &pos_alloc_, nullptr) != VK_SUCCESS) {
+    return false;
+  }
 
-  const VmaAllocationCreateInfo vma_dev_info{
-      .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-
-  if (vmaCreateBuffer(allocator_, &vb_info, &vma_dev_info, &vertex_buffer_,
-                      &vertex_alloc_, nullptr) != VK_SUCCESS) {
+  const VkBufferCreateInfo attr_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = static_cast<VkDeviceSize>(max_vertices) * sizeof(NkVertexAttr),
+      .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+      .sharingMode = sharing_mode,
+      .queueFamilyIndexCount = qf_count,
+      .pQueueFamilyIndices = qf_ptr};
+  if (vmaCreateBuffer(allocator_, &attr_info, &vma_dev_info, &attr_buffer_,
+                      &attr_alloc_, nullptr) != VK_SUCCESS) {
+    shutdown();
     return false;
   }
 
@@ -244,38 +261,45 @@ bool MegaBuffer::initialize(VkDevice device, VmaAllocator allocator,
                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
       .sharingMode = sharing_mode,
-      .queueFamilyIndexCount =
-          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_family_count : 0u,
-      .pQueueFamilyIndices =
-          (sharing_mode == VK_SHARING_MODE_CONCURRENT) ? queue_families : nullptr};
-
+      .queueFamilyIndexCount = qf_count,
+      .pQueueFamilyIndices = qf_ptr};
   if (vmaCreateBuffer(allocator_, &ib_info, &vma_dev_info, &index_buffer_,
                       &index_alloc_, nullptr) != VK_SUCCESS) {
     shutdown();
     return false;
   }
 
-  VkBufferDeviceAddressInfo vb_bda_info{
+  VkBufferDeviceAddressInfo pos_bda_info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-      .buffer = vertex_buffer_};
-  vertex_bda_ = vkGetBufferDeviceAddress(device, &vb_bda_info);
+      .buffer = pos_buffer_};
+  pos_bda_ = vkGetBufferDeviceAddress(device, &pos_bda_info);
+
+  VkBufferDeviceAddressInfo attr_bda_info{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = attr_buffer_};
+  attr_bda_ = vkGetBufferDeviceAddress(device, &attr_bda_info);
 
   VkBufferDeviceAddressInfo ib_bda_info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
       .buffer = index_buffer_};
   index_bda_ = vkGetBufferDeviceAddress(device, &ib_bda_info);
 
-  vertex_suballoc_.initialize(vertex_bytes);
+  vertex_suballoc_.initialize(max_vertices);
   index_suballoc_.initialize(index_bytes);
   return true;
 }
 
 void MegaBuffer::shutdown() {
   if (allocator_) {
-    if (vertex_buffer_) {
-      vmaDestroyBuffer(allocator_, vertex_buffer_, vertex_alloc_);
-      vertex_buffer_ = VK_NULL_HANDLE;
-      vertex_alloc_ = nullptr;
+    if (pos_buffer_) {
+      vmaDestroyBuffer(allocator_, pos_buffer_, pos_alloc_);
+      pos_buffer_ = VK_NULL_HANDLE;
+      pos_alloc_ = nullptr;
+    }
+    if (attr_buffer_) {
+      vmaDestroyBuffer(allocator_, attr_buffer_, attr_alloc_);
+      attr_buffer_ = VK_NULL_HANDLE;
+      attr_alloc_ = nullptr;
     }
     if (index_buffer_) {
       vmaDestroyBuffer(allocator_, index_buffer_, index_alloc_);
@@ -283,28 +307,31 @@ void MegaBuffer::shutdown() {
       index_alloc_ = nullptr;
     }
   }
-  vertex_bda_ = 0;
+  pos_bda_ = 0;
+  attr_bda_ = 0;
   index_bda_ = 0;
 }
 
-bool MegaBuffer::allocate_mesh(uint32_t vertex_bytes, uint32_t index_bytes,
-                               uint32_t &out_v_offset, uint32_t &out_i_offset) {
-  // 24-byte vertex stride alignment: align to sizeof(NkVertex) so vertex_offset
-  // is an exact integer multiple of vertex stride for vkCmdDrawIndexed!
-  if (!vertex_suballoc_.allocate(vertex_bytes, sizeof(NkVertex), out_v_offset)) {
+bool MegaBuffer::allocate_mesh(uint32_t vertex_count, uint32_t index_bytes,
+                               uint32_t &out_first_vertex,
+                               uint32_t &out_index_byte_offset) {
+  // Align logical vertex slot to 4 vertices (48 B pos / 128 B attr) so both SoA
+  // streams share an identical vertexOffset and stay friendly to L1/fetch lines.
+  if (!vertex_suballoc_.allocate(vertex_count, 4u, out_first_vertex)) {
     return false;
   }
-  if (!index_suballoc_.allocate(index_bytes, sizeof(uint32_t), out_i_offset)) {
-    vertex_suballoc_.free(out_v_offset, vertex_bytes);
+  if (!index_suballoc_.allocate(index_bytes, sizeof(uint32_t),
+                                out_index_byte_offset)) {
+    vertex_suballoc_.free(out_first_vertex, vertex_count);
     return false;
   }
   return true;
 }
 
-void MegaBuffer::free_mesh(uint32_t v_offset, uint32_t v_bytes,
-                           uint32_t i_offset, uint32_t i_bytes) {
-  vertex_suballoc_.free(v_offset, v_bytes);
-  index_suballoc_.free(i_offset, i_bytes);
+void MegaBuffer::free_mesh(uint32_t first_vertex, uint32_t vertex_count,
+                           uint32_t index_byte_offset, uint32_t index_bytes) {
+  vertex_suballoc_.free(first_vertex, vertex_count);
+  index_suballoc_.free(index_byte_offset, index_bytes);
 }
 
 bool RingStagingTransfer::initialize(VkDevice device, VmaAllocator allocator,
@@ -469,23 +496,26 @@ bool RingStagingTransfer::reserve_staging(uint32_t bytes, uint32_t alignment,
   return false;
 }
 
-bool RingStagingTransfer::upload_batch(const NkMeshUploadDesc *descs,
-                                       uint32_t count,
-                                       const uint32_t *v_dst_offsets,
-                                       const uint32_t *i_dst_offsets,
-                                       MegaBuffer &mega_buffer,
-                                       uint64_t &out_timeline_value) {
+bool RingStagingTransfer::upload_batch_soa(const NkMeshSoaUploadDesc *descs,
+                                           uint32_t count,
+                                           const uint32_t *first_vertices,
+                                           const uint32_t *i_dst_offsets,
+                                           MegaBuffer &mega_buffer,
+                                           uint64_t &out_timeline_value) {
   if (count == 0) {
     return true;
   }
 
   uint32_t total_staging_bytes{0};
   for (uint32_t i{0}; i < count; ++i) {
-    const uint32_t vb_bytes =
-        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertex));
+    const uint32_t pos_bytes =
+        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertexPos));
+    const uint32_t attr_bytes =
+        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertexAttr));
     const uint32_t ib_bytes =
         descs[i].index_count * static_cast<uint32_t>(sizeof(uint32_t));
-    total_staging_bytes = align_up(total_staging_bytes, 16u) + vb_bytes;
+    total_staging_bytes = align_up(total_staging_bytes, 16u) + pos_bytes;
+    total_staging_bytes = align_up(total_staging_bytes, 16u) + attr_bytes;
     total_staging_bytes = align_up(total_staging_bytes, 16u) + ib_bytes;
   }
 
@@ -516,28 +546,46 @@ bool RingStagingTransfer::upload_batch(const NkMeshUploadDesc *descs,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
   vkBeginCommandBuffer(slot.cmd_buffer, &begin_info);
 
-  std::vector<VkBufferCopy2> vb_copies;
+  std::vector<VkBufferCopy2> pos_copies;
+  std::vector<VkBufferCopy2> attr_copies;
   std::vector<VkBufferCopy2> ib_copies;
-  vb_copies.reserve(count);
+  pos_copies.reserve(count);
+  attr_copies.reserve(count);
   ib_copies.reserve(count);
 
   uint32_t cursor{0};
   for (uint32_t i{0}; i < count; ++i) {
-    const uint32_t vb_bytes =
-        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertex));
+    const uint32_t pos_bytes =
+        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertexPos));
+    const uint32_t attr_bytes =
+        descs[i].vertex_count * static_cast<uint32_t>(sizeof(NkVertexAttr));
     const uint32_t ib_bytes =
         descs[i].index_count * static_cast<uint32_t>(sizeof(uint32_t));
 
-    if (vb_bytes > 0) {
+    if (pos_bytes > 0) {
       cursor = align_up(cursor, 16u);
       const uint32_t src_off = staging_base + cursor;
-      std::memcpy(mapped_ptr_ + src_off, descs[i].vertices, vb_bytes);
-      vb_copies.push_back(VkBufferCopy2{
+      std::memcpy(mapped_ptr_ + src_off, descs[i].positions, pos_bytes);
+      pos_copies.push_back(VkBufferCopy2{
           .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
           .srcOffset = src_off,
-          .dstOffset = v_dst_offsets[i],
-          .size = vb_bytes});
-      cursor += vb_bytes;
+          .dstOffset = static_cast<VkDeviceSize>(first_vertices[i]) *
+                       sizeof(NkVertexPos),
+          .size = pos_bytes});
+      cursor += pos_bytes;
+    }
+
+    if (attr_bytes > 0) {
+      cursor = align_up(cursor, 16u);
+      const uint32_t src_off = staging_base + cursor;
+      std::memcpy(mapped_ptr_ + src_off, descs[i].attributes, attr_bytes);
+      attr_copies.push_back(VkBufferCopy2{
+          .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+          .srcOffset = src_off,
+          .dstOffset = static_cast<VkDeviceSize>(first_vertices[i]) *
+                       sizeof(NkVertexAttr),
+          .size = attr_bytes});
+      cursor += attr_bytes;
     }
 
     if (ib_bytes > 0) {
@@ -555,14 +603,24 @@ bool RingStagingTransfer::upload_batch(const NkMeshUploadDesc *descs,
 
   vmaFlushAllocation(allocator_, staging_alloc_, 0, VK_WHOLE_SIZE);
 
-  if (!vb_copies.empty()) {
-    VkCopyBufferInfo2 copy_vb{
+  if (!pos_copies.empty()) {
+    VkCopyBufferInfo2 copy_pos{
         .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
         .srcBuffer = staging_buffer_,
-        .dstBuffer = mega_buffer.vertex_buffer(),
-        .regionCount = static_cast<uint32_t>(vb_copies.size()),
-        .pRegions = vb_copies.data()};
-    vkCmdCopyBuffer2(slot.cmd_buffer, &copy_vb);
+        .dstBuffer = mega_buffer.pos_buffer(),
+        .regionCount = static_cast<uint32_t>(pos_copies.size()),
+        .pRegions = pos_copies.data()};
+    vkCmdCopyBuffer2(slot.cmd_buffer, &copy_pos);
+  }
+
+  if (!attr_copies.empty()) {
+    VkCopyBufferInfo2 copy_attr{
+        .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+        .srcBuffer = staging_buffer_,
+        .dstBuffer = mega_buffer.attr_buffer(),
+        .regionCount = static_cast<uint32_t>(attr_copies.size()),
+        .pRegions = attr_copies.data()};
+    vkCmdCopyBuffer2(slot.cmd_buffer, &copy_attr);
   }
 
   if (!ib_copies.empty()) {
@@ -662,9 +720,13 @@ void FrameInstanceArena::flush(VmaAllocator allocator,
 }
 
 bool FrameConstantsArena::initialize(VkDevice device, VmaAllocator allocator) {
+  constexpr VkDeviceSize total_size =
+      sizeof(NkFrameConstants) + sizeof(NkFrameAuxConstants);
+  static_assert(total_size == 384);
+
   const VkBufferCreateInfo buf_info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = sizeof(NkFrameConstants),
+      .size = total_size,
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -680,7 +742,7 @@ bool FrameConstantsArena::initialize(VkDevice device, VmaAllocator allocator) {
     return false;
   }
 
-  mapped_ptr = static_cast<NkFrameConstants *>(out_info.pMappedData);
+  mapped_ptr = static_cast<uint8_t *>(out_info.pMappedData);
   VkBufferDeviceAddressInfo bda_info{
       .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
   bda = vkGetBufferDeviceAddress(device, &bda_info);
@@ -691,8 +753,15 @@ bool FrameConstantsArena::initialize(VkDevice device, VmaAllocator allocator) {
   defaults.view_proj[5] = 1.0f;
   defaults.view_proj[10] = 1.0f;
   defaults.view_proj[15] = 1.0f;
+  defaults.prev_view_proj[0] = 1.0f;
+  defaults.prev_view_proj[5] = 1.0f;
+  defaults.prev_view_proj[10] = 1.0f;
+  defaults.prev_view_proj[15] = 1.0f;
   defaults.camera_pos_exposure[3] = 1.0f;
   write(allocator, defaults);
+
+  NkFrameAuxConstants aux_defaults{};
+  write_aux(allocator, aux_defaults);
   return true;
 }
 
@@ -712,6 +781,16 @@ void FrameConstantsArena::write(VmaAllocator allocator,
     return;
   }
   std::memcpy(mapped_ptr, &constants, sizeof(NkFrameConstants));
+  vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
+}
+
+void FrameConstantsArena::write_aux(VmaAllocator allocator,
+                                    const NkFrameAuxConstants &aux) const {
+  if (!mapped_ptr) {
+    return;
+  }
+  std::memcpy(mapped_ptr + sizeof(NkFrameConstants), &aux,
+              sizeof(NkFrameAuxConstants));
   vmaFlushAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
 }
 
